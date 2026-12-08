@@ -1,0 +1,11 @@
+live-markdown/src/LiveMarkdown.Avalonia/Controls/MarkdownSelectionScope.cs
+  ai_agent 18-21,51-52,54-57,103-110,113,131,211
+live-markdown/tests/LiveMarkdown.Avalonia.Tests/MarkdownSelectionScopeTests.cs
+  ai_agent 139-163
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.2",
+  "base_commit_sha": "6155e1a817a1492272ae43701c3d84d88b048905",
+  "prompts": {}
+}
