@@ -1,4 +1,5 @@
-﻿using System.Text;
+﻿using System.Runtime.CompilerServices;
+using System.Text;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Documents;
@@ -11,6 +12,12 @@ internal sealed class MarkdownSelectionScope(Visual root)
 {
     private static readonly AttachedProperty<MarkdownSelectionScope?> StateProperty =
         AvaloniaProperty.RegisterAttached<MarkdownRenderer, Visual, MarkdownSelectionScope?>("SelectionState");
+
+    // Hidden selections still need a notification when shown again. Weak keys keep a selection
+    // in an abandoned, unrooted renderer from keeping its document alive.
+    [ThreadStatic]
+    private static ConditionalWeakTable<MarkdownTextBlock, object>? visibilityWatch;
+    private static readonly object watched = new();
 
     private readonly HashSet<MarkdownRenderer> renderers = [];
     private readonly HashSet<MarkdownTextBlock> selectedBlocks = [];
@@ -41,14 +48,13 @@ internal sealed class MarkdownSelectionScope(Visual root)
         });
         Visual.IsVisibleProperty.Changed.AddClassHandler<Visual>((visual, _) =>
         {
-            // Ancestor visibility changes do not change the descendants' own IsVisible properties.
-            foreach (var block in visual.GetSelfAndVisualDescendants().OfType<MarkdownTextBlock>())
+            if (visibilityWatch is null) return;
+            foreach (var (block, _) in visibilityWatch)
             {
-                if (block.SelectionScope?.blockIndices?.ContainsKey(block) == true)
-                {
-                    block.SelectionScope.interactionOwner?.CancelSelectionInteraction();
-                }
-                block.SelectionScope?.UpdateSelection(block);
+                if (block.SelectionScope is not { } scope || !IsVisualAncestor(visual, block)) continue;
+                if (scope.blockIndices?.ContainsKey(block) == true)
+                    scope.interactionOwner?.CancelSelectionInteraction();
+                scope.UpdateSelection(block);
             }
         });
         Visual.VisualParentProperty.Changed.AddClassHandler<Visual>((visual, change) =>
@@ -94,8 +100,17 @@ internal sealed class MarkdownSelectionScope(Visual root)
         renderer.SetCanCopy(false);
     }
 
+    private void WatchVisibility(MarkdownTextBlock block)
+    {
+        if (block.SelectionStart != block.SelectionEnd || blockIndices?.ContainsKey(block) == true)
+            (visibilityWatch ??= new()).TryAdd(block, watched);
+        else
+            visibilityWatch?.Remove(block);
+    }
+
     internal void UpdateSelection(MarkdownTextBlock block)
     {
+        WatchVisibility(block);
         if (block.IsEffectivelyVisible && block.SelectionStart != block.SelectionEnd)
         {
             selectedBlocks.Add(block);
@@ -113,6 +128,7 @@ internal sealed class MarkdownSelectionScope(Visual root)
         {
             interactionOwner?.CancelSelectionInteraction();
         }
+        visibilityWatch?.Remove(block);
         selectedBlocks.Remove(block);
         Publish();
     }
@@ -120,7 +136,7 @@ internal sealed class MarkdownSelectionScope(Visual root)
     internal string GetSelectedText()
     {
         var text = new StringBuilder();
-        foreach (var block in MarkdownRenderer.GetVisibleMarkdownTextBlockDescendants(root))
+        foreach (var block in BlocksInReadingOrder())
         {
             if (block.FindAncestorOfType<MarkdownTextBlock>() is not null) continue;
             var selected = block.ActualSelectedText;
@@ -133,7 +149,7 @@ internal sealed class MarkdownSelectionScope(Visual root)
 
     private MarkdownTextBlock[] GetVisibleBlocks()
     {
-        MarkdownTextBlock[] blocks = [.. MarkdownRenderer.GetVisibleMarkdownTextBlockDescendants(root)];
+        var blocks = BlocksInReadingOrder();
         // Detached renderers remain usable without requiring visual-tree attachment first.
         foreach (var block in blocks)
         {
@@ -142,12 +158,57 @@ internal sealed class MarkdownSelectionScope(Visual root)
         return blocks;
     }
 
+    /// <summary>
+    /// The scope's visible blocks in READING order. Inside one renderer that is tree order, which the
+    /// enumeration already gives. Across renderers — a scope declared on a root they share — it is the order
+    /// the renderers are laid out in, top to bottom then left to right, which need not be the order they were
+    /// added: a virtualizing host appends new containers and reuses pooled ones in place, so its children sit
+    /// in no particular order. The range between two blocks is their distance in this list, and the copied
+    /// text is this list's concatenation, so the list has to read the way the screen does.
+    /// </summary>
+    private MarkdownTextBlock[] BlocksInReadingOrder()
+    {
+        MarkdownTextBlock[] blocks = [.. MarkdownRenderer.GetVisibleMarkdownTextBlockDescendants(root)];
+        if (root is MarkdownRenderer || blocks.Length < 2) return blocks;
+
+        // Keyed by the OUTERMOST renderer below the root, so a renderer nested in a row rides with its row;
+        // ties (same renderer) fall back to tree order, keeping the sort stable within a renderer.
+        var keyed = new (MarkdownTextBlock Block, Point Origin, int Order)[blocks.Length];
+        for (var i = 0; i < blocks.Length; i++)
+        {
+            keyed[i] = (blocks[i], OwningRendererOrigin(blocks[i]), i);
+        }
+
+        Array.Sort(keyed, static (a, b) =>
+        {
+            var byY = a.Origin.Y.CompareTo(b.Origin.Y);
+            if (byY != 0) return byY;
+            var byX = a.Origin.X.CompareTo(b.Origin.X);
+            return byX != 0 ? byX : a.Order.CompareTo(b.Order);
+        });
+
+        for (var i = 0; i < keyed.Length; i++) blocks[i] = keyed[i].Block;
+        return blocks;
+    }
+
+    private Point OwningRendererOrigin(MarkdownTextBlock block)
+    {
+        Visual owner = block;
+        for (var v = block.GetVisualParent(); v is not null && !ReferenceEquals(v, root); v = v.GetVisualParent())
+        {
+            if (v is MarkdownRenderer) owner = v;
+        }
+
+        return owner.TranslatePoint(default, root) ?? default;
+    }
+
     internal void BeginInteraction(MarkdownRenderer owner)
     {
         interactionOwner?.CancelSelectionInteraction();
         ActiveBlocks = GetVisibleBlocks();
         blockIndices = new Dictionary<MarkdownTextBlock, int>(ActiveBlocks.Length);
         for (var i = 0; i < ActiveBlocks.Length; i++) blockIndices.Add(ActiveBlocks[i], i);
+        foreach (var block in ActiveBlocks) (visibilityWatch ??= new()).TryAdd(block, watched);
         interactionOwner = owner;
     }
 
@@ -155,8 +216,10 @@ internal sealed class MarkdownSelectionScope(Visual root)
     {
         if (interactionOwner != owner) return;
         interactionOwner = null;
-        ActiveBlocks = null;
         blockIndices = null;
+        if (ActiveBlocks is { } blocks)
+            foreach (var block in blocks) WatchVisibility(block);
+        ActiveBlocks = null;
         Anchor = null;
     }
 
@@ -270,6 +333,11 @@ internal sealed class MarkdownSelectionScope(Visual root)
     private static int GetPlaceholderIndex(MarkdownTextBlock parent, MarkdownTextBlock child)
     {
         if (parent.Inlines == null) return -1;
+
+        // Walking the inlines to look for a child that is not underneath this block at all is by far
+        // the usual case -- two blocks taken from the scope are almost never nested -- and it costs
+        // the whole inline tree to answer no. The visual parent chain answers it in a few steps.
+        if (!IsVisualAncestor(parent, child)) return -1;
 
         var currentOffset = 0;
         if (parent.Inlines.Any(ProcessInlineOffset))

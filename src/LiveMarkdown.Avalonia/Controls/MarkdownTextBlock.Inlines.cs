@@ -22,7 +22,7 @@ public partial class MarkdownTextBlock
     public InlineGeometry? GetInlineGeometry(Inline inline)
     {
         ArgumentNullException.ThrowIfNull(inline);
-        if (GetTextLayout(this) is not { } layout) return null;
+        if (GetHitTestLayout() is not { } layout) return null;
 
         EnsureInlineRanges(layout);
         if (!_inlineRangesBySource.TryGetValue(inline, out var range)) return null;
@@ -39,7 +39,7 @@ public partial class MarkdownTextBlock
     /// </summary>
     public Inline? GetInlineAt(Point point)
     {
-        if (GetTextLayout(this) is not { } layout) return null;
+        if (GetHitTestLayout() is not { } layout) return null;
 
         EnsureInlineRanges(layout);
         foreach (var range in _inlineRanges)
@@ -59,7 +59,7 @@ public partial class MarkdownTextBlock
     /// </summary>
     public Link? GetLinkAt(Point point)
     {
-        if (GetTextLayout(this) is not { } layout) return null;
+        if (GetHitTestLayout() is not { } layout) return null;
 
         EnsureInlineRanges(layout);
         foreach (var range in _inlineRanges)

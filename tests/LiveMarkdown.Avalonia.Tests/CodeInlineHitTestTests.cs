@@ -2,7 +2,10 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Documents;
 using Avalonia.Headless;
+using Avalonia.Input;
+using Avalonia.Interactivity;
 using Avalonia.Media;
+using Avalonia.Threading;
 using NUnit.Framework;
 
 namespace LiveMarkdown.Avalonia.Tests;
@@ -26,6 +29,175 @@ public class CodeInlineHitTestTests
     {
         // Shared for the whole assembly — see HeadlessSession. Deliberately not disposed.
     }
+
+    [Test]
+    public async Task TwoChipsWithTheSameTextAreDrawnInTheirOwnPlaces()
+    {
+        // Chips are shaped once per (text, typography) and the shaped form is reused, because what
+        // changes between measures is only where a chip SITS. Two chips reading the same thing share
+        // that form, so this is the test that its position did not come along with it.
+        var result = await session.Dispatch(
+            () =>
+            {
+                var first = new CodeInline { Text = "same", Background = Brushes.Gainsboro };
+                var second = new CodeInline { Text = "same", Background = Brushes.Gainsboro };
+                var block = new MarkdownTextBlock { FontSize = 16, FontFamily = FontFamily.Default };
+                block.Inlines!.Add(new Run("start "));
+                block.Inlines!.Add(first);
+                block.Inlines!.Add(new Run(" middle "));
+                block.Inlines!.Add(second);
+                block.Inlines!.Add(new Run(" end"));
+
+                var window = new Window { Width = 600, Height = 300, Content = block };
+                try
+                {
+                    window.Show();
+
+                    var firstRects = block.GetCodeInlineRects(first);
+                    var secondRects = block.GetCodeInlineRects(second);
+                    return (
+                        First: firstRects.Count > 0 ? firstRects[0] : default,
+                        Second: secondRects.Count > 0 ? secondRects[0] : default,
+                        FirstHit: block.GetCodeInlineAt(firstRects[0].Center) == first,
+                        SecondHit: block.GetCodeInlineAt(secondRects[0].Center) == second);
+                }
+                finally
+                {
+                    window.Close();
+                }
+            },
+            CancellationToken.None);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result.First.Width, Is.GreaterThan(0), "the first chip was laid out");
+            Assert.That(result.Second.Width, Is.GreaterThan(0), "and so was the second");
+            Assert.That(result.Second.X, Is.GreaterThan(result.First.X), "the second sits after the first, not on top of it");
+            Assert.That(result.First.Width, Is.EqualTo(result.Second.Width).Within(0.01), "same text, same width");
+            Assert.That(result.FirstHit, Is.True, "a point on the first chip finds the first");
+            Assert.That(result.SecondHit, Is.True, "and a point on the second finds the second");
+        });
+    }
+
+    // A host's hover cue (an underline on the chip or link under the pointer) is a property change on an
+    // inline, and Avalonia drops the block's text layout the moment one happens. The next hit test can arrive
+    // before layout runs again -- the same pointer event's bubble pass, or the renderer and the block each
+    // testing one press -- and has to find the same thing, or the hover clears the cue it has just set.
+
+    private static (MarkdownTextBlock Block, Window Window) Laidout(Inline inline)
+    {
+        var block = new MarkdownTextBlock { Background = Brushes.Transparent, FontSize = 16 };
+        block.Inlines!.Add(new Run("lead in "));
+        block.Inlines!.Add(inline);
+        block.Inlines!.Add(new Run(" gap "));
+        var window = new Window { Width = 600, Height = 200, Content = block };
+        window.Show();
+        window.UpdateLayout();
+        Dispatcher.UIThread.RunJobs();
+        return (block, window);
+    }
+
+    [Test]
+    public Task A_Chip_Is_Found_Between_A_Property_Change_And_The_Next_Layout() => session.Dispatch(() =>
+    {
+        foreach (var styled in new[] { false, true })
+        {
+            var chip = styled
+                ? new CodeInline { Text = "https://example.com", Background = Brushes.Gainsboro, Padding = new Thickness(4, 0), CornerRadius = new CornerRadius(4) }
+                : new CodeInline { Text = "https://example.com" };
+            var (block, window) = Laidout(chip);
+            try
+            {
+                var at = block.GetCodeInlineRects(chip)[0].Center;
+
+                // On, off and on again: a cue is set and cleared as the pointer comes and goes.
+                foreach (var decorations in new[] { TextDecorations.Underline, null, TextDecorations.Underline })
+                {
+                    chip.TextDecorations = decorations;
+                    Assert.That(block.GetCodeInlineRects(chip), Is.Not.Empty, $"styled={styled}: rects before layout runs again");
+                    Assert.That(block.GetCodeInlineAt(at), Is.SameAs(chip), $"styled={styled}: the point still finds the chip before layout");
+
+                    window.UpdateLayout();
+                    Dispatcher.UIThread.RunJobs();
+                    Assert.That(block.GetCodeInlineAt(block.GetCodeInlineRects(chip)[0].Center), Is.SameAs(chip), $"styled={styled}: and after it");
+                }
+            }
+            finally
+            {
+                window.Close();
+            }
+        }
+    }, CancellationToken.None);
+
+    [Test]
+    public Task A_Link_Is_Found_Between_A_Property_Change_And_The_Next_Layout() => session.Dispatch(() =>
+    {
+        var link = new Link { HRef = new Uri("https://example.com") };
+        link.Inlines.Add(new Run("a linked note"));
+        var (block, window) = Laidout(link);
+        try
+        {
+            var at = block.GetInlineGeometry(link)!.Rects[0].Center;
+            foreach (var decorations in new[] { TextDecorations.Underline, null, TextDecorations.Underline })
+            {
+                link.TextDecorations = decorations;
+                Assert.That(block.GetLinkAt(at), Is.SameAs(link), "the point still finds the link before layout runs again");
+                Assert.That(block.GetInlineAt(at), Is.Not.Null, "and the inline under it");
+                Assert.That(block.GetInlineGeometry(link)?.Rects, Is.Not.Null.And.Not.Empty, "and the link has geometry");
+
+                window.UpdateLayout();
+                Dispatcher.UIThread.RunJobs();
+                Assert.That(block.GetLinkAt(at), Is.SameAs(link), "and after it");
+            }
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, CancellationToken.None);
+
+    [Test]
+    public Task A_Hover_Cue_Survives_The_Move_That_Set_It() => session.Dispatch(() =>
+    {
+        // The host's shape exactly: one handler on tunnel AND bubble, so a move runs it twice, and the first
+        // run's underline drops the layout the second run hit-tests against.
+        var chip = new CodeInline { Text = "https://example.com" };
+        var (block, window) = Laidout(chip);
+        try
+        {
+            CodeInline? hovered = null;
+            block.AddHandler(InputElement.PointerMovedEvent, (_, e) =>
+            {
+                var hit = block.GetCodeInlineAt(e.GetPosition(block));
+                if (ReferenceEquals(hit, hovered)) return;
+                if (hovered is not null) hovered.TextDecorations = null;
+                hovered = hit;
+                if (hit is not null) hit.TextDecorations = TextDecorations.Underline;
+            }, RoutingStrategies.Tunnel | RoutingStrategies.Bubble);
+
+            var at = block.TranslatePoint(block.GetCodeInlineRects(chip)[0].Center, window)!.Value;
+            window.MouseMove(at);
+            Assert.That(chip.TextDecorations, Is.Not.Null.And.Not.Empty, "the chip under the pointer keeps its cue through the move");
+            window.UpdateLayout();
+            window.MouseMove(new Point(at.X + 1, at.Y));
+            Assert.That(chip.TextDecorations, Is.Not.Null.And.Not.Empty, "and through the next move along it");
+        }
+        finally
+        {
+            window.Close();
+        }
+    }, CancellationToken.None);
+
+    [Test]
+    public Task Before_Its_First_Layout_A_Block_Builds_No_Layout_To_Hit_Test() => session.Dispatch(() =>
+    {
+        var chip = new CodeInline { Text = "chip" };
+        var block = new MarkdownTextBlock();
+        block.Inlines!.Add(chip);
+        Assert.That(block.GetCodeInlineRects(chip), Is.Empty);
+        Assert.That(block.GetCodeInlineAt(new Point(5, 5)), Is.Null);
+        Assert.That(block.IsMeasureValid, Is.False, "nothing was measured to answer");
+    }, CancellationToken.None);
 
     /// <summary>A laid-out block: "before " + `chip` + " after".</summary>
     private static (MarkdownTextBlock Block, CodeInline Chip, Window Window) Build(

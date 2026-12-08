@@ -57,6 +57,13 @@ internal sealed record PreparedPositionedGraph(
 
     private static PreparedPositionedNode PrepareNode(PositionedNode node)
     {
+        // The icon room went in at the front of the label, and wrapping keeps it there: it is not whitespace.
+        if (node.Label.StartsWith(MermaidPresenter.IconRoom, StringComparison.Ordinal))
+        {
+            var label = node.Label[MermaidPresenter.IconRoom.Length..];
+            return new PreparedPositionedNode(node, MermaidInlineTextParser.Parse(label, node.IsMarkdown), HasIconRoom: true);
+        }
+
         return new PreparedPositionedNode(
             node,
             MermaidInlineTextParser.Parse(node.Label, node.IsMarkdown));
@@ -147,7 +154,9 @@ internal sealed class PreparedPositionedEdge(
 /// <summary>
 /// Prepared node label for a Flowchart/State graph.
 /// </summary>
-internal sealed record PreparedPositionedNode(PositionedNode Node, MermaidTextLayout LabelLayout);
+/// <param name="HasIconRoom">The box was laid out with room for a <see cref="MermaidPresenter.NodeIcons"/> icon
+/// beside the label (and the label no longer carries the room it was measured with).</param>
+internal sealed record PreparedPositionedNode(PositionedNode Node, MermaidTextLayout LabelLayout, bool HasIconRoom = false);
 
 /// <summary>
 /// Prepared note label for a Flowchart/State graph.

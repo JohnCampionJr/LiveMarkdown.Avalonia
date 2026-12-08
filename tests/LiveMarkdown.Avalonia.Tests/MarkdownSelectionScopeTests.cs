@@ -136,6 +136,32 @@ public class MarkdownSelectionScopeTests
     }
 
     [Test]
+    public async Task RestoringNestedVisibility_RequiresBothAncestorsBeforeSelectedTextCanBeCopied()
+    {
+        var states = await Session.Dispatch(() =>
+        {
+            var first = Renderer("kept");
+            var sibling = Renderer("sibling");
+            var inner = new Border { Child = first };
+            var outer = new Border { Child = inner };
+            var window = new Window { Content = Scope(outer, sibling) };
+            try
+            {
+                window.Show();
+                Block(first).SelectAll();
+                outer.IsVisible = false;
+                inner.IsVisible = false;
+                outer.IsVisible = true;
+                var stillHidden = sibling.CanCopy;
+                inner.IsVisible = true;
+                return (stillHidden, sibling.CanCopy, sibling.SelectedText);
+            }
+            finally { window.Close(); }
+        }, CancellationToken.None);
+        Assert.That(states, Is.EqualTo((false, true, "kept")));
+    }
+
+    [Test]
     public async Task ClearingDocument_RemovesOldSelection()
     {
         var result = await Session.Dispatch(() =>

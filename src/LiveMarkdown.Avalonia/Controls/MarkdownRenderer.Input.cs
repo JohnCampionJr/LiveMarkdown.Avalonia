@@ -125,11 +125,13 @@ public partial class MarkdownRenderer
     {
         base.OnAttachedToVisualTree(e);
         RefreshSelectionScope();
+        ResumeUpdateProducerSubscription();
     }
 
     /// <inheritdoc/>
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
+        SuspendUpdateProducerSubscription();
         ClearContextMenuCandidate();
         ClearPointerOverBlock();
         ReleaseSelectionScope();

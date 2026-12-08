@@ -1,8 +1,13 @@
 <Project>
+
+  <PropertyGroup>
+    <!-- Overridable so a fork can build against a patched Mermaider without editing this file. -->
+    <MermaiderVersion Condition="'$(MermaiderVersion)' == ''">0.17.0</MermaiderVersion>
+  </PropertyGroup>
   <PropertyGroup>
     <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
-    <AvaloniaVersion>12.0.0</AvaloniaVersion>
-    <!-- Keep published libraries on 12.0.0; demo diagnostics and ShadUI need a newer host. -->
+    <!-- Libraries need 12.1.0 for TextRunCache; demo diagnostics and ShadUI need a newer host still. -->
+    <AvaloniaVersion>12.1.0</AvaloniaVersion>
     <AvaloniaVersion Condition="$([System.String]::Copy('$(MSBuildProjectName)').StartsWith('LiveMarkdown.Avalonia.Demo')) Or '$(MSBuildProjectName)' == 'ShadUI'">12.1.6</AvaloniaVersion>
     <SvgControlsVersion>12.0.0</SvgControlsVersion>
     <TextMateSharpVersion>2.0.0</TextMateSharpVersion>
@@ -32,7 +37,7 @@
     <PackageVersion Include="TextMateSharp" Version="$(TextMateSharpVersion)" />
     <PackageVersion Include="TextMateSharp.Grammars" Version="$(TextMateSharpVersion)" />
     <PackageVersion Include="RaTeX.Avalonia" Version="1.0.0" />
-    <PackageVersion Include="Mermaider" Version="0.16.0" />
+    <PackageVersion Include="Mermaider" Version="$(MermaiderVersion)" />
   </ItemGroup>
   <ItemGroup Label="Testing">
     <PackageVersion Include="BenchmarkDotNet" Version="0.15.8" />

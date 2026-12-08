@@ -50,10 +50,39 @@ partial class MarkdownRenderer
     /// <summary>
     /// Gets the searchable text buffers produced by the most recently committed render.
     /// </summary>
+    /// <remarks>
+    /// Built on demand. Producing it walks every text block in the renderer and takes each one's
+    /// layout text, which on a document of fifteen hundred blocks costs about 90 KB on the UI thread
+    /// after every layout -- and every keystroke into a streaming document causes a layout. Reading
+    /// this property, or binding to it, is what tells the renderer somebody wants it; from then on it
+    /// is kept current exactly as before. Either way it reads null until a layout has run for the
+    /// current document version, which is the contract it had when it was built eagerly.
+    /// </remarks>
     public MarkdownTextProjection? RenderedTextProjection
     {
-        get;
-        private set => SetAndRaise(RenderedTextProjectionProperty, ref field, value);
+        get
+        {
+            _renderedTextProjectionWanted = true;
+
+            // A version has been laid out but nothing was built for it, because until this read
+            // nobody had asked for one.
+            if (field is null && _renderedTextStateVersion is { } version)
+            {
+                RenderedTextProjection = CreateRenderedTextProjection(version, GetTextBlocksInRenderer());
+            }
+
+            return field;
+        }
+
+        private set
+        {
+            if (value is null)
+            {
+                _projectionSnapshot = null;
+                _projectedBlocks = [];
+            }
+            SetAndRaise(RenderedTextProjectionProperty, ref field, value);
+        }
     }
 
     /// <summary>
@@ -75,11 +104,35 @@ partial class MarkdownRenderer
     } = [];
 
     private TextSearchMatcher? _textSearchMatcher;
+
+    /// <summary>Bumped every time the active matcher is replaced or cleared, and carried in each block's
+    /// <see cref="MarkdownTextBlock.SearchMemo"/> so that installing a search invalidates every memo by
+    /// construction — including a caller that re-applies the SAME delegate instance after changing what it
+    /// captured, which delegate identity alone would not catch.</summary>
+    private int _textSearchGeneration;
+    // A text block can be moved between renderers. Generations must distinguish their matchers too,
+    // rather than accidentally accepting another renderer's first-query memo as our first query.
+    private static int nextTextSearchGeneration;
     private string _textSearchHighlightName = DefaultTextSearchHighlightName;
     private string? _textSearchAppliedHighlightName;
     private int _textSearchPriority;
-    private HashSet<MarkdownTextBlock>? _textSearchAppliedBlocks;
+    private Dictionary<MarkdownTextBlock, TextHighlight>? _textSearchAppliedHighlights;
+    private Dictionary<MarkdownTextBlock, TextHighlight>? _textSearchSpareHighlights;
+    private readonly record struct SearchBlockState(MarkdownTextBlock Block, string Text,
+        IReadOnlyList<TextHighlightRange> Ranges, TextHighlight? Highlight);
+    private SearchBlockState[] _textSearchSnapshot = [];
+    private int _textSearchSnapshotGeneration;
     private long? _pendingRenderedTextStateVersion;
+    internal int RenderedTextBlockCollections { get; private set; }
+    internal int RenderedTextProjectionBuilds { get; private set; }
+
+    /// <summary>The document version of the last completed layout, or null before the first one.</summary>
+    private long? _renderedTextStateVersion;
+
+    /// <summary>Whether anything has ever read <see cref="RenderedTextProjection"/>.</summary>
+    private bool _renderedTextProjectionWanted;
+    private MarkdownTextProjection? _projectionSnapshot;
+    private MarkdownTextBlock[] _projectedBlocks = [];
 
     /// <summary>
     /// Finds and paints all matches produced by a caller-supplied matcher.
@@ -97,7 +150,7 @@ partial class MarkdownRenderer
         ArgumentNullException.ThrowIfNull(matcher);
         ArgumentException.ThrowIfNullOrEmpty(highlightName);
 
-        _textSearchMatcher = matcher;
+        SetTextSearchMatcher(matcher);
         _textSearchHighlightName = highlightName;
         _textSearchPriority = priority;
         ApplyTextSearchCore(GetTextBlocksInRenderer());
@@ -162,20 +215,32 @@ partial class MarkdownRenderer
     /// </summary>
     public void ClearTextSearch()
     {
-        _textSearchMatcher = null;
+        SetTextSearchMatcher(null);
         ClearAppliedTextSearch();
+        if (!_renderedTextProjectionWanted) collectedTextBlocks = [];
+    }
+
+    private void SetTextSearchMatcher(TextSearchMatcher? matcher)
+    {
+        _textSearchMatcher = matcher;
+        _textSearchGeneration = Interlocked.Increment(ref nextTextSearchGeneration);
+        _textSearchSnapshot = [];
     }
 
     private void ClearAppliedTextSearch()
     {
-        if (_textSearchAppliedBlocks is { } appliedBlocks)
+        _textSearchSnapshot = [];
+        _textSearchSpareHighlights?.Clear();
+        if (_textSearchAppliedHighlights is { } appliedHighlights)
         {
-            foreach (var block in appliedBlocks)
+            foreach (var (block, applied) in appliedHighlights)
             {
-                block.Highlights.Remove(_textSearchAppliedHighlightName ?? _textSearchHighlightName);
+                var name = _textSearchAppliedHighlightName ?? _textSearchHighlightName;
+                if (block.Highlights.TryGetValue(name, out var current) && ReferenceEquals(current, applied))
+                    block.Highlights.Remove(name);
             }
 
-            appliedBlocks.Clear();
+            appliedHighlights.Clear();
         }
 
         _textSearchAppliedHighlightName = null;
@@ -188,8 +253,29 @@ partial class MarkdownRenderer
         TextSearchMatches = [];
     }
 
-    private MarkdownTextBlock[] GetTextBlocksInRenderer() =>
-        [.. GetRenderedMarkdownTextBlockDescendants(documentNode.Control)];
+    private MarkdownTextBlock[] collectedTextBlocks = [];
+
+    private MarkdownTextBlock[] GetTextBlocksInRenderer()
+    {
+        RenderedTextBlockCollections++;
+        // Validate order/visibility on every read, but retain the private array when the tree
+        // is unchanged. Custom nodes and external visual edits therefore remain observable.
+        var previous = collectedTextBlocks;
+        List<MarkdownTextBlock>? changed = null;
+        var count = 0;
+        foreach (var block in GetRenderedMarkdownTextBlockDescendants(documentNode.Control))
+        {
+            if (changed is null && (count >= previous.Length || !ReferenceEquals(previous[count], block)))
+            {
+                changed = new List<MarkdownTextBlock>(count + 1);
+                for (var i = 0; i < count; i++) changed.Add(previous[i]);
+            }
+            changed?.Add(block);
+            count++;
+        }
+        if (changed is null && count == previous.Length) return previous;
+        return collectedTextBlocks = changed is null ? previous[..count] : changed.ToArray();
+    }
 
     internal void InvalidateRenderedTextState()
     {
@@ -209,13 +295,40 @@ partial class MarkdownRenderer
         if (_pendingRenderedTextStateVersion is not { } sourceVersion) return;
 
         _pendingRenderedTextStateVersion = null;
+        _renderedTextStateVersion = sourceVersion;
+
+        // Both of the things below need the block list, and collecting it is itself the larger half
+        // of the cost, so it is only collected when one of them is actually wanted.
+        var wantsProjection = _renderedTextProjectionWanted;
+        var wantsSearch = _textSearchMatcher is not null;
+        if (!wantsProjection && !wantsSearch) return;
+
         var blocks = GetTextBlocksInRenderer();
-        RenderedTextProjection = CreateRenderedTextProjection(sourceVersion, blocks);
-        ApplyTextSearchCore(blocks);
+        if (wantsProjection) RenderedTextProjection = CreateRenderedTextProjection(sourceVersion, blocks);
+        if (wantsSearch) ApplyTextSearchCore(blocks);
     }
 
-    private static MarkdownTextProjection CreateRenderedTextProjection(long sourceVersion, MarkdownTextBlock[] blocks)
+    private MarkdownTextProjection CreateRenderedTextProjection(long sourceVersion, MarkdownTextBlock[] blocks)
     {
+        if (_projectionSnapshot is { } previous && previous.SourceVersion == sourceVersion &&
+            _projectedBlocks.Length == blocks.Length && previous.Buffers.Count == blocks.Length)
+        {
+            var unchanged = true;
+            for (var i = 0; i < blocks.Length; i++)
+            {
+                var block = blocks[i];
+                var buffer = previous.Buffers[i];
+                var text = block.LayoutText;
+                if (!ReferenceEquals(_projectedBlocks[i], block) || !buffer.SourceSpan.Equals(block.SourceSpan) ||
+                    !ReferenceEquals(buffer.Text.Text, text) || buffer.Text.Start != 0 || buffer.Text.Length != text.Length)
+                {
+                    unchanged = false;
+                    break;
+                }
+            }
+            if (unchanged) return previous;
+        }
+        RenderedTextProjectionBuilds++;
         var buffers = new MarkdownTextBuffer[blocks.Length];
         for (var i = 0; i < blocks.Length; i++)
         {
@@ -223,7 +336,8 @@ partial class MarkdownRenderer
             buffers[i] = new MarkdownTextBuffer(block.SourceSpan, new StringSlice(block.LayoutText));
         }
 
-        return new MarkdownTextProjection(sourceVersion, buffers);
+        _projectedBlocks = blocks;
+        return _projectionSnapshot = new MarkdownTextProjection(sourceVersion, buffers);
     }
 
     private void ApplyTextSearchCore(MarkdownTextBlock[] blocks)
@@ -233,13 +347,35 @@ partial class MarkdownRenderer
             return;
         }
 
+        // Memoized matching alone still rebuilt dictionaries, a hash set, and every match on each
+        // unchanged refresh. Preserve the aggregate result as well. Check registry identities so
+        // externally replaced/removed highlights are repaired just as on a normal search pass.
+        if (CanReuseTextSearchResults(blocks)) return;
+
         var pendingRanges = new Dictionary<MarkdownTextBlock, IReadOnlyList<TextHighlightRange>>();
         var matches = new List<TextHighlightMatch>();
 
         foreach (var block in blocks)
         {
             var text = block.LayoutText;
-            var ranges = NormalizeRanges(matcher(block, text), text.Length);
+
+            // Re-match only the blocks that can have changed. This runs on every completed layout over
+            // every block in the renderer, and streaming a token changes exactly one of them — see
+            // MarkdownTextBlock.SearchMemo for why the LayoutText instance is a sound key and which way
+            // a miss fails.
+            IReadOnlyList<TextHighlightRange> ranges;
+            if (block.SearchMemo is { } memo &&
+                memo.Generation == _textSearchGeneration &&
+                ReferenceEquals(memo.Text, text))
+            {
+                ranges = memo.Ranges;
+            }
+            else
+            {
+                ranges = NormalizeRanges(matcher(block, text), text.Length);
+                block.SearchMemo = (_textSearchGeneration, text, ranges);
+            }
+
             if (ranges.Count == 0)
             {
                 continue;
@@ -251,15 +387,17 @@ partial class MarkdownRenderer
 
         var previousHighlightName = _textSearchAppliedHighlightName;
 
-        if (_textSearchAppliedBlocks is { } appliedBlocks)
+        var appliedHighlights = _textSearchAppliedHighlights ??= new();
+        var nextAppliedHighlights = _textSearchSpareHighlights ??= new();
+        nextAppliedHighlights.Clear();
+        foreach (var (block, applied) in appliedHighlights)
         {
-            foreach (var block in appliedBlocks)
+            if (previousHighlightName is not null &&
+                (!pendingRanges.ContainsKey(block) || previousHighlightName != _textSearchHighlightName)
+                && block.Highlights.TryGetValue(previousHighlightName, out var current)
+                && ReferenceEquals(current, applied))
             {
-                if (previousHighlightName is not null &&
-                    (!pendingRanges.ContainsKey(block) || previousHighlightName != _textSearchHighlightName))
-                {
-                    block.Highlights.Remove(previousHighlightName);
-                }
+                block.Highlights.Remove(previousHighlightName);
             }
         }
 
@@ -267,17 +405,59 @@ partial class MarkdownRenderer
         {
             if (block.Highlights.TryGetValue(_textSearchHighlightName, out var existing) &&
                 existing.Priority == _textSearchPriority &&
-                existing.Ranges.SequenceEqual(ranges))
+                existing.Ranges.SequenceEqual(ranges) &&
+                appliedHighlights.TryGetValue(block, out var owned) && ReferenceEquals(existing, owned))
             {
+                nextAppliedHighlights[block] = existing;
                 continue;
             }
 
             block.Highlights.Set(_textSearchHighlightName, ranges, _textSearchPriority);
+            if (block.Highlights.TryGetValue(_textSearchHighlightName, out var highlight)) nextAppliedHighlights[block] = highlight;
         }
 
-        _textSearchAppliedBlocks = [.. pendingRanges.Keys];
+        appliedHighlights.Clear(); // the spare keeps capacity, never references to retired blocks
+        _textSearchAppliedHighlights = nextAppliedHighlights;
+        _textSearchSpareHighlights = appliedHighlights;
         _textSearchAppliedHighlightName = pendingRanges.Count > 0 ? _textSearchHighlightName : null;
         TextSearchMatches = matches;
+        var snapshot = new SearchBlockState[blocks.Length];
+        for (var i = 0; i < blocks.Length; i++)
+        {
+            var block = blocks[i];
+            var memo = block.SearchMemo!.Value;
+            block.Highlights.TryGetValue(_textSearchHighlightName, out var highlight);
+            snapshot[i] = new(block, memo.Text, memo.Ranges, highlight);
+        }
+        _textSearchSnapshot = snapshot;
+        _textSearchSnapshotGeneration = _textSearchGeneration;
+    }
+
+    private bool CanReuseTextSearchResults(MarkdownTextBlock[] blocks)
+    {
+        if (_textSearchSnapshotGeneration != _textSearchGeneration || _textSearchSnapshot.Length != blocks.Length) return false;
+        for (var i = 0; i < blocks.Length; i++)
+        {
+            var block = blocks[i];
+            var state = _textSearchSnapshot[i];
+            if (!ReferenceEquals(state.Block, block)) return false;
+            var text = block.LayoutText;
+            IReadOnlyList<TextHighlightRange> ranges;
+            if (block.SearchMemo is { } memo && memo.Generation == _textSearchGeneration && ReferenceEquals(memo.Text, text))
+                ranges = memo.Ranges;
+            else
+            {
+                ranges = NormalizeRanges(_textSearchMatcher!(block, text), text.Length);
+                block.SearchMemo = (_textSearchGeneration, text, ranges);
+            }
+            // A changed tail can keep the same ranges. Public matches identify blocks/ranges,
+            // not a text revision, so their aggregate can survive that append unchanged.
+            if (!ReferenceEquals(state.Ranges, ranges) && !state.Ranges.SequenceEqual(ranges)) return false;
+            block.Highlights.TryGetValue(_textSearchHighlightName, out var highlight);
+            if (!ReferenceEquals(state.Highlight, highlight)) return false;
+            _textSearchSnapshot[i] = new(block, text, ranges, highlight);
+        }
+        return true;
     }
 
     private IReadOnlyList<TextHighlightMatch> ApplyTextSearch<TState>(
@@ -286,7 +466,7 @@ partial class MarkdownRenderer
         string highlightName,
         int priority)
     {
-        _textSearchMatcher = (block, text) => matcher(block, text, state);
+        SetTextSearchMatcher((block, text) => matcher(block, text, state));
         _textSearchHighlightName = highlightName;
         _textSearchPriority = priority;
         ApplyTextSearchCore(GetTextBlocksInRenderer());

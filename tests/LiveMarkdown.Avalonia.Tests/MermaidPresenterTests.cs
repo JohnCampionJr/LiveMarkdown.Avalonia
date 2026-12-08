@@ -7,6 +7,7 @@ using Mermaider.Layout;
 using Mermaider.Models;
 using NUnit.Framework;
 using MermaidRenderOptions = Mermaider.Models.RenderOptions;
+using Point = Avalonia.Point;
 
 namespace LiveMarkdown.Avalonia.Tests;
 
@@ -115,6 +116,180 @@ public class MermaidPresenterTests
         };
 
         Assert.DoesNotThrow(() => presenter.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity)));
+    }
+
+    [Test]
+    public void NodeAt_NamesTheFlowchartNodeUnderAPoint()
+    {
+        var presenter = new MermaidPresenter
+        {
+            Text = """
+                   graph TD
+                       first[First box] --> second[Second box]
+                   """
+        };
+        presenter.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+
+        var first = presenter.NodeBounds("first");
+        var second = presenter.NodeBounds("second");
+        Assert.That(first, Is.Not.Null);
+        Assert.That(second, Is.Not.Null);
+        // On the edge between the two boxes: inside the diagram, on no node.
+        var between = new Point(first!.Value.Center.X, (first.Value.Bottom + second!.Value.Top) / 2);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(presenter.NodeAt(first.Value.Center), Is.EqualTo("first"));
+            Assert.That(presenter.NodeAt(second.Value.Center), Is.EqualTo("second"));
+            Assert.That(presenter.NodeAt(first.Value.TopLeft + new Vector(1, 1)), Is.EqualTo("first"));
+            Assert.That(presenter.NodeAt(between), Is.Null);
+            Assert.That(presenter.NodeAt(new Point(-5, -5)), Is.Null);
+            Assert.That(presenter.NodeBounds("missing"), Is.Null);
+        });
+    }
+
+    [Test]
+    public void NodeAt_LaysTheDiagramOutWhenItHasNotBeenMeasured()
+    {
+        var measured = new MermaidPresenter { Text = "graph LR\n    A --> B" };
+        measured.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+        var center = measured.NodeBounds("B")!.Value.Center;
+
+        var fresh = new MermaidPresenter { Text = "graph LR\n    A --> B" };
+
+        Assert.That(fresh.NodeAt(center), Is.EqualTo("B"));
+    }
+
+    [Test]
+    public void NodeAt_FollowsTheTextWhenItChanges()
+    {
+        var presenter = new MermaidPresenter { Text = "graph LR\n    A --> B" };
+        presenter.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+        var center = presenter.NodeBounds("A")!.Value.Center;
+
+        presenter.Text = "graph LR\n    C --> D";
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(presenter.NodeAt(center), Is.EqualTo("C"));
+            Assert.That(presenter.NodeBounds("A"), Is.Null);
+        });
+    }
+
+    [Test]
+    public void NodeAt_NamesAStateDiagramState()
+    {
+        var presenter = new MermaidPresenter
+        {
+            Text = """
+                   stateDiagram-v2
+                       Idle --> Running
+                   """
+        };
+        presenter.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+
+        Assert.That(presenter.NodeAt(presenter.NodeBounds("Running")!.Value.Center), Is.EqualTo("Running"));
+    }
+
+    [Test]
+    public void NodeAt_FollowsTheShiftALeftNoteGivesTheDrawing()
+    {
+        var presenter = new MermaidPresenter
+        {
+            Text = """
+                   stateDiagram-v2
+                       Idle --> Running
+                       note left of Idle : waiting for work
+                   """
+        };
+        presenter.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+
+        var idle = presenter.NodeBounds("Idle")!.Value;
+
+        Assert.Multiple(() =>
+        {
+            // The note (at least 120 wide) is drawn to the node's left, inside the control, so the node is drawn past it.
+            Assert.That(idle.Left, Is.GreaterThanOrEqualTo(120));
+            Assert.That(idle.Right, Is.LessThanOrEqualTo(presenter.DesiredSize.Width));
+            Assert.That(presenter.NodeAt(idle.Center), Is.EqualTo("Idle"));
+            Assert.That(presenter.NodeAt(new Point(idle.Left - 5, idle.Center.Y)), Is.Null);
+        });
+    }
+
+    // Layout only asks whether a node has an icon. A RectangleGeometry makes its platform shape lazily, so these
+    // run without the render platform; MermaidNodeIconRenderTests draws one.
+    private static MermaidNodeIcon LayoutIcon() => new(new RectangleGeometry(new Rect(0, 0, 10, 10)));
+
+    [Test]
+    public void NodeIcons_WidensOnlyTheBoxesThatHaveOne()
+    {
+        const string source = "graph LR\n    plain[Same label] --> iconic[Same label]";
+        var icon = LayoutIcon();
+        var without = new MermaidPresenter { Text = source };
+        without.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+        var with = new MermaidPresenter { Text = source, NodeIcons = id => id == "iconic" ? icon : null };
+        with.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(with.NodeBounds("plain")!.Value.Width, Is.EqualTo(without.NodeBounds("plain")!.Value.Width));
+            Assert.That(with.NodeBounds("iconic")!.Value.Width, Is.GreaterThanOrEqualTo(without.NodeBounds("iconic")!.Value.Width + 25),
+                "room for a ~1.6em icon and its gap beside the label");
+        });
+    }
+
+    [Test]
+    public void NodeIcons_RoomNeverReachesTheDrawnLabelEvenWhenItWraps()
+    {
+        var icon = LayoutIcon();
+        var presenter = new MermaidPresenter
+        {
+            Text = "graph LR\n    a[A label long enough that Mermaider wraps it onto a second line] --> b[Short]",
+            NodeIcons = _ => icon,
+        };
+        presenter.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+
+        var nodes = presenter.PreparedGraph!.Nodes;
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(nodes.Select(n => n.HasIconRoom), Is.All.True);
+            Assert.That(nodes.Select(n => n.LabelLayout.Text), Has.None.Contains(MermaidPresenter.IconRoom[0]));
+            Assert.That(nodes.Single(n => n.Node.Id == "a").LabelLayout.Text, Does.StartWith("A label").And.Contain("\n"));
+        });
+    }
+
+    [Test]
+    public void NodeIcons_ReplacingTheFunctionLaysTheDiagramOutAgain()
+    {
+        var icon = LayoutIcon();
+        var presenter = new MermaidPresenter { Text = "graph LR\n    a[Label] --> b[Label]" };
+        presenter.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+        var before = presenter.NodeBounds("a")!.Value.Width;
+
+        presenter.NodeIcons = _ => icon;
+        presenter.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+
+        Assert.That(presenter.NodeBounds("a")!.Value.Width, Is.GreaterThan(before));
+    }
+
+    [Test]
+    public void NodeAt_IsNullForDiagramsWithoutFlowchartNodes()
+    {
+        var presenter = new MermaidPresenter
+        {
+            Text = """
+                   sequenceDiagram
+                       Alice->>Bob: Hello
+                   """
+        };
+        presenter.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(presenter.NodeAt(new Point(presenter.DesiredSize.Width / 2, presenter.DesiredSize.Height / 2)), Is.Null);
+            Assert.That(presenter.NodeBounds("Alice"), Is.Null);
+        });
     }
 
     [Test]
@@ -310,6 +485,31 @@ public class MermaidPresenterTests
             Assert.That(flowchartProvider.FlowchartCalls, Is.EqualTo(1));
             Assert.That(classProvider.ClassCalls, Is.EqualTo(1));
             Assert.That(erProvider.ErCalls, Is.EqualTo(1));
+        });
+    }
+
+    [Test]
+    public void RenderOptions_StrictStylingStripsClassDefAndStillRenders()
+    {
+        var stripped = new List<StrictStylingViolation>();
+        var presenter = new MermaidPresenter
+        {
+            Text = """
+                   flowchart LR
+                       A:::accent --> B
+                       classDef accent fill:#e8f3ff,stroke:#2f80ed,color:#123;
+                   """,
+            RenderOptions = new MermaidRenderOptions
+            {
+                Strict = new StrictStylingOptions { OnStripped = v => stripped.AddRange(v) }
+            }
+        };
+
+        Assert.DoesNotThrow(() => presenter.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity)));
+        Assert.Multiple(() =>
+        {
+            Assert.That(presenter.DesiredSize.Width, Is.GreaterThan(0));
+            Assert.That(stripped.Select(v => v.Kind), Does.Contain(StrictStylingViolationKind.ClassDefDirective));
         });
     }
 

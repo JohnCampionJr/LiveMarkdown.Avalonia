@@ -4,6 +4,7 @@
 
 using System.Windows.Input;
 using Avalonia;
+using Avalonia.VisualTree;
 using Avalonia.Controls;
 using Avalonia.Controls.Metadata;
 using Avalonia.Interactivity;
@@ -244,7 +245,13 @@ public partial class MarkdownRenderer : Control
     private void ApplyDocumentUpdateCore(MarkdownDocumentUpdate? value)
     {
         var previous = documentUpdate;
+        if (value is not MarkdownDocumentUpdate.Incremental incrementalBlocks || previous is null ||
+            !incrementalBlocks.Follows(previous) || !this.IsAttachedToVisualTree()) collectedTextBlocks = [];
         if (!SetAndRaise(DocumentUpdateProperty, ref documentUpdate, value)) return;
+
+        using var capture = MarkdownRenderDiagnostics.Begin(
+            value is null ? "clear" : value is MarkdownDocumentUpdate.Incremental delta && previous is not null && delta.Follows(previous)
+                ? "incremental" : "full", value?.Document.GetLength() ?? 0);
 
         // Build detached renderers too, so attaching or realizing one never exposes an
         // intermediate empty tree before its first measure.
@@ -259,7 +266,9 @@ public partial class MarkdownRenderer : Control
                     value.Version);
 
             var time = DateTimeOffset.UtcNow;
-            documentNode.Update(documentNode, value.Document, change, CancellationToken.None);
+            var unchangedPrefix = value is MarkdownDocumentUpdate.Incremental proved && previous is not null && proved.Follows(previous)
+                ? proved.UnchangedPrefixBlockCount : null;
+            documentNode.UpdateWithPrefix(value.Document, change, unchangedPrefix, CancellationToken.None);
 
             if (VerboseLogger?.IsValid is true)
             {
@@ -272,19 +281,30 @@ public partial class MarkdownRenderer : Control
         else
         {
             documentNode.Clear();
+            collectedTextBlocks = [];
         }
 
         RenderedTextProjection = null;
-        ClearAppliedTextSearch();
+        _renderedTextStateVersion = null;
         if (value is not null)
         {
+            // The search is NOT torn down here. Removing a named highlight that carries a foreground
+            // rebuilds that block's text layout, so clearing every matched block and re-applying it
+            // after the layout invalidated each of them twice per document update -- on a document
+            // streaming in, that was most of what a keystroke cost. ApplyTextSearchCore already
+            // diffs: it drops the highlight from blocks that no longer match and leaves a block whose
+            // ranges are unchanged alone. It runs from LayoutUpdated, which is raised before the
+            // frame is drawn, so nothing stale is ever painted.
             ScheduleRenderedTextStateRefresh(value.Version);
         }
         else
         {
+            // Nothing will be laid out to re-apply against, so what is painted now has to go.
+            ClearAppliedTextSearch();
             _pendingRenderedTextStateVersion = null;
         }
 
         InvalidateMeasure();
+        capture.Complete();
     }
 }

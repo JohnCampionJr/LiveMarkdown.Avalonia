@@ -1,4 +1,5 @@
 using Avalonia.Controls;
+using Avalonia.Headless;
 using Avalonia.LogicalTree;
 using Markdig;
 using Markdig.Extensions.Tables;
@@ -10,8 +11,14 @@ namespace LiveMarkdown.Avalonia.Tests;
 [NonParallelizable]
 public class MarkdownRendererStreamingTests
 {
+    private HeadlessUnitTestSession session = null!;
+
+    [OneTimeSetUp]
+    public void StartSession() => session = HeadlessSession.Current;
+
     [Test]
-    public void UpdatingOpenFenceInfo_ReplacesCodeBlockNodeWithMermaidBlockNode()
+    public Task UpdatingOpenFenceInfo_ReplacesCodeBlockNodeWithMermaidBlockNode() => session.Dispatch(
+        () =>
     {
         MarkdownNode.Register<MermaidBlockNode>();
         var pipeline = new MarkdownPipelineBuilder().UseMermaid().Build();
@@ -51,10 +58,12 @@ public class MarkdownRendererStreamingTests
 
         Assert.That(documentNode.Control.GetLogicalDescendants().OfType<CodeBlock>(), Is.Empty);
         Assert.That(documentNode.Control.GetLogicalDescendants().OfType<MermaidPresenter>(), Has.Exactly(1).Items);
-    }
+    },
+        CancellationToken.None);
 
     [Test]
-    public void TableNode_SynchronizesEdgeClassesAndKeepsContentInsideRoundedContainer()
+    public Task TableNode_SynchronizesEdgeClassesAndKeepsContentInsideRoundedContainer() => session.Dispatch(
+        () =>
     {
         const string initialMarkdown =
             "| Element | Purpose |\n" +
@@ -110,5 +119,6 @@ public class MarkdownRendererStreamingTests
             Assert.That(updatedCells.Where(cell => Grid.GetRow(cell) < 2), Has.None.Matches<Border>(cell => cell is not null && cell.Classes.Contains("LastRow")));
             Assert.That(updatedCells.Where(cell => Grid.GetRow(cell) == 2), Has.All.Matches<Border>(cell => cell is not null && cell.Classes.Contains("LastRow")));
         });
-    }
+    },
+        CancellationToken.None);
 }

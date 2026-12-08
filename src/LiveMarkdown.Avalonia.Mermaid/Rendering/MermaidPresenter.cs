@@ -101,6 +101,28 @@ public class MermaidPresenter : Control
     }
 
     /// <summary>
+    /// Defines the <see cref="NodeIcons"/> property.
+    /// </summary>
+    public static readonly StyledProperty<Func<string, MermaidNodeIcon?>?> NodeIconsProperty =
+        AvaloniaProperty.Register<MermaidPresenter, Func<string, MermaidNodeIcon?>?>(nameof(NodeIcons));
+
+    /// <summary>
+    /// Gives a flowchart or state-diagram node an icon drawn on the left of its label, by the node's id from the
+    /// source; null (or a null answer) leaves the node as it is.
+    /// </summary>
+    /// <remarks>
+    /// A node with an icon is laid out wider, so the icon has room beside the label; the edges are routed around
+    /// the wider box like any other. The function is asked during layout (which nodes have one) and again while
+    /// drawing (the icon itself), so it must answer the same way for the same id until it is replaced. Setting a
+    /// new function lays the diagram out again.
+    /// </remarks>
+    public Func<string, MermaidNodeIcon?>? NodeIcons
+    {
+        get => GetValue(NodeIconsProperty);
+        set => SetValue(NodeIconsProperty, value);
+    }
+
+    /// <summary>
     /// Defines the <see cref="EdgeLabelFontSize"/> property.
     /// </summary>
     public static readonly StyledProperty<double> EdgeLabelFontSizeProperty =
@@ -593,6 +615,7 @@ public class MermaidPresenter : Control
         AffectsMeasure<MermaidPresenter>(
             TextProperty,
             RenderOptionsProperty,
+            NodeIconsProperty,
             FontFamilyProperty,
             FontSizeProperty,
             NodeLabelFontSizeProperty,
@@ -712,6 +735,7 @@ public class MermaidPresenter : Control
         {
             case nameof(Text):
             case nameof(RenderOptions):
+            case nameof(NodeIcons):
                 _state = MermaidDiagramState.Empty;
                 break;
             case nameof(Foreground):
@@ -846,6 +870,69 @@ public class MermaidPresenter : Control
         }
     }
 
+    /// <summary>
+    /// Returns the id of the flowchart or state-diagram node drawn at <paramref name="point"/>, or <see langword="null"/>
+    /// when the point is on no node or the diagram is of another kind.
+    /// </summary>
+    /// <param name="point">A point in this control's own coordinates, as <c>PointerEventArgs.GetPosition(presenter)</c>
+    /// gives it; any transform a host applies around the presenter is already accounted for there.</param>
+    /// <remarks>
+    /// The id is the one the source gives the node (<c>A</c> in <c>A[Label]</c>), which is what lets a host map a
+    /// click back to whatever the node stands for. Hit-testing uses the node's layout box, so a click anywhere in
+    /// it counts, whatever its shape. Where boxes overlap, the node drawn last (on top) wins.
+    /// </remarks>
+    public string? NodeAt(Point point)
+    {
+        string? hit = null;
+        foreach (var (id, bounds) in PositionedNodes())
+        {
+            if (bounds.Contains(point))
+            {
+                hit = id;
+            }
+        }
+
+        return hit;
+    }
+
+    /// <summary>
+    /// Returns the layout box of the flowchart or state-diagram node with <paramref name="id"/>, in this control's
+    /// coordinates, or <see langword="null"/> when there is no such node.
+    /// </summary>
+    public Rect? NodeBounds(string id)
+    {
+        foreach (var (nodeId, bounds) in PositionedNodes())
+        {
+            if (nodeId == id)
+            {
+                return bounds;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>The flowchart or state graph as last laid out and prepared for drawing, or null for any other diagram.</summary>
+    internal PreparedPositionedGraph? PreparedGraph => _state.Diagram as PreparedPositionedGraph;
+
+    // Where each node is drawn: its layout box moved by the same -MinX the renderer pushes before drawing.
+    private IEnumerable<(string Id, Rect Bounds)> PositionedNodes()
+    {
+        var state = _state;
+        if (state == MermaidDiagramState.Empty && Text is { Length: > 0 })
+        {
+            state = _state = BuildState(Text);
+        }
+
+        var (nodes, minX) = state.Diagram switch
+        {
+            PreparedPositionedGraph preparedGraph => (preparedGraph.Nodes.Select(node => node.Node), preparedGraph.MinX),
+            PositionedGraph positionedGraph => (positionedGraph.Nodes, positionedGraph.MinX),
+            _ => ([], 0)
+        };
+        return nodes.Select(node => (node.Id, new Rect(node.X - minX, node.Y, node.Width, node.Height)));
+    }
+
     private TRenderer CreateRendererPart<TRenderer>() where TRenderer : MermaidRenderer, new()
     {
         var renderer = new TRenderer();
@@ -965,8 +1052,8 @@ public class MermaidPresenter : Control
                 DiagramType.Radar => LayoutRadar(input, UseRendererPart<RadarRenderer>(), out size),
                 DiagramType.Treemap => LayoutTreemap(input, UseRendererPart<TreemapRenderer>(), out size),
                 DiagramType.Venn => LayoutVenn(input, UseRendererPart<VennRenderer>(), out size),
-                DiagramType.Flowchart => LayoutFlowchart(input, options, out size),
-                DiagramType.State => LayoutState(input, options, out size),
+                DiagramType.Flowchart => LayoutFlowchart(input, options, NodeIcons, out size),
+                DiagramType.State => LayoutState(input, options, NodeIcons, out size),
                 _ => throw new NotSupportedException($"Diagram type '{diagramType}' is not supported by the native Mermaid presenter yet.")
             };
 
@@ -1052,21 +1139,50 @@ public class MermaidPresenter : Control
         return diagram;
     }
 
-    private static PreparedPositionedGraph LayoutFlowchart(MermaidInput input, MermaidRenderOptions? options, out Size size)
+    private static PreparedPositionedGraph LayoutFlowchart(MermaidInput input, MermaidRenderOptions? options,
+        Func<string, MermaidNodeIcon?>? nodeIcons, out Size size)
     {
         var provider = options?.LayoutProvider ?? Mermaider.MermaidRenderer.LayoutProvider;
-        var diagram = provider.LayoutFlowchart(FlowchartParser.Parse(input.Lines), options, options?.Strict);
+        var diagram = provider.LayoutFlowchart(ReserveIconRoom(FlowchartParser.Parse(input.Lines), nodeIcons), options, options?.Strict);
         size = new Size(diagram.Width - diagram.MinX, diagram.Height);
         return PreparedPositionedGraph.Prepare(diagram);
     }
 
-    private static PreparedPositionedGraph LayoutState(MermaidInput input, MermaidRenderOptions? options, out Size size)
+    private static PreparedPositionedGraph LayoutState(MermaidInput input, MermaidRenderOptions? options,
+        Func<string, MermaidNodeIcon?>? nodeIcons, out Size size)
     {
         var provider = options?.LayoutProvider ?? Mermaider.MermaidRenderer.LayoutProvider;
-        var diagram = provider.LayoutFlowchart(StateParser.Parse(input.Lines), options, options?.Strict);
+        var diagram = provider.LayoutFlowchart(ReserveIconRoom(StateParser.Parse(input.Lines), nodeIcons), options, options?.Strict);
         size = new Size(diagram.Width - diagram.MinX, diagram.Height);
         return PreparedPositionedGraph.Prepare(diagram);
     }
+
+    /// <summary>
+    /// Widens the boxes of the nodes <paramref name="nodeIcons"/> gives an icon, so the icon has room beside the
+    /// label. Mermaider sizes a box from its label alone, so the room goes in as <see cref="IconRoom"/> at the
+    /// label's front; preparing the graph takes it back out and remembers the node has an icon.
+    /// </summary>
+    private static MermaidGraph ReserveIconRoom(MermaidGraph graph, Func<string, MermaidNodeIcon?>? nodeIcons)
+    {
+        if (nodeIcons is null) return graph;
+        var nodes = new Dictionary<string, MermaidNode>(graph.Nodes.Count);
+        var reserved = false;
+        foreach (var (id, node) in graph.Nodes)
+        {
+            var withIcon = node.Label.Length > 0 && nodeIcons(id) is not null;
+            nodes[id] = withIcon ? node with { Label = IconRoom + node.Label } : node;
+            reserved |= withIcon;
+        }
+
+        return reserved ? graph with { Nodes = nodes } : graph;
+    }
+
+    /// <summary>
+    /// The room an icon takes at the front of a label while Mermaider sizes the box: word joiners, which Mermaider
+    /// counts as one average character each (about 7.6px at its 14px label size, ~30px for four) but which are not
+    /// whitespace, so neither trimming nor word wrapping separates them from the label.
+    /// </summary>
+    internal const string IconRoom = "⁠⁠⁠⁠";
 
     private void DrawBackground(DrawingContext dc)
     {

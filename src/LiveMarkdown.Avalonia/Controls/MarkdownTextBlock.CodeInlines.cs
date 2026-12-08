@@ -1,6 +1,7 @@
 ﻿using System.Runtime.CompilerServices;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Layout;
 using Avalonia.Media.TextFormatting;
 
 namespace LiveMarkdown.Avalonia;
@@ -19,6 +20,32 @@ namespace LiveMarkdown.Avalonia;
 /// </summary>
 public partial class MarkdownTextBlock
 {
+    private TextLayout? codeInlineGeometryLayout;
+    private Dictionary<CodeInline, IReadOnlyList<Rect>>? codeInlineGeometry;
+    internal int CodeInlineGeometryBuilds { get; private set; }
+
+    private void ClearCodeInlineGeometry()
+    {
+        codeInlineGeometryLayout = null;
+        codeInlineGeometry?.Clear();
+    }
+
+    private IReadOnlyList<Rect> GetCachedCodeInlineSpanRects(TextLayout layout, CodeInlineSpan span)
+    {
+        if (!ReferenceEquals(codeInlineGeometryLayout, layout))
+        {
+            codeInlineGeometry?.Clear();
+            codeInlineGeometryLayout = layout;
+        }
+        var cache = codeInlineGeometry ??= [];
+        if (cache.TryGetValue(span.Source, out var rects)) return rects;
+        CodeInlineGeometryBuilds++;
+        // Do not expose a mutable List/array that can corrupt subsequent pointer hit tests.
+        rects = GetCodeInlineSpanRects(layout, span).AsReadOnly();
+        cache.Add(span.Source, rects);
+        return rects;
+    }
+
     /// <summary>
     /// the <see cref="TextLayout"/> property will create a new layout if it is null, may cause a side effect.
     /// </summary>
@@ -26,6 +53,33 @@ public partial class MarkdownTextBlock
     /// <returns></returns>
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_textLayout")]
     private static extern ref TextLayout? GetTextLayout(TextBlock block);
+
+    /// <summary>
+    /// The layout to hit-test against: the current one, or, when a property change on an inline has dropped it
+    /// since this block was last laid out, the one the next layout pass would build, built now.
+    /// </summary>
+    /// <remarks>
+    /// Avalonia discards a block's text layout the moment an inline's property changes -- a host's hover
+    /// underlining the chip or link under the pointer, say -- and builds the next one only in the next layout
+    /// pass. A hit test in between (the same pointer event's bubble pass, or the block testing a press the
+    /// renderer has just tested) found nothing, so the host was told the point it had just hit was empty and
+    /// cleared the cue it had just set. Measuring and arranging again with the constraints this block was last
+    /// given rebuilds the same layout early. A block that has never been laid out has no constraints, and still
+    /// gets no layout and no hit.
+    /// </remarks>
+    private TextLayout? GetHitTestLayout()
+    {
+        if (GetTextLayout(this) is { } layout) return layout;
+        if (LayoutInformation.GetPreviousMeasureConstraint(this) is not { } constraint ||
+            LayoutInformation.GetPreviousArrangeBounds(this) is not { } bounds)
+        {
+            return null;
+        }
+
+        Measure(constraint);
+        Arrange(bounds);
+        return GetTextLayout(this);
+    }
 
     /// <summary>
     /// The inline-code chip at <paramref name="point"/> (in this block's coordinates), or null when the point
@@ -41,13 +95,14 @@ public partial class MarkdownTextBlock
     /// </remarks>
     public CodeInline? GetCodeInlineAt(Point point)
     {
-        if (GetTextLayout(this) is not { } textLayout) return null;
+        if (GetHitTestLayout() is not { } textLayout) return null;
 
-        foreach (var span in GetCodeInlineSpans())
+        foreach (var span in GetCachedCodeInlineSpans())
         {
-            foreach (var rect in GetCodeInlineSpanRects(textLayout, span))
+            var rects = GetCachedCodeInlineSpanRects(textLayout, span);
+            for (var i = 0; i < rects.Count; i++)
             {
-                if (rect.Contains(point)) return span.Source;
+                if (rects[i].Contains(point)) return span.Source;
             }
         }
 
@@ -62,11 +117,11 @@ public partial class MarkdownTextBlock
     /// </summary>
     public IReadOnlyList<Rect> GetCodeInlineRects(CodeInline inline)
     {
-        if (GetTextLayout(this) is not { } textLayout) return [];
+        if (GetHitTestLayout() is not { } textLayout) return [];
 
-        foreach (var span in GetCodeInlineSpans())
+        foreach (var span in GetCachedCodeInlineSpans())
         {
-            if (ReferenceEquals(span.Source, inline)) return GetCodeInlineSpanRects(textLayout, span);
+            if (ReferenceEquals(span.Source, inline)) return GetCachedCodeInlineSpanRects(textLayout, span);
         }
 
         return [];

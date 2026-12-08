@@ -517,6 +517,12 @@ public class DefaultRenderer : MermaidRenderer
         var colorStr = node.InlineStyle?.GetValueOrDefault("color");
         var textBrush = presenter.GetCachedBrush(colorStr, presenter.Foreground);
 
+        if (preparedNode.HasIconRoom && presenter.NodeIcons?.Invoke(node.Id) is { } icon)
+        {
+            DrawIconAndLabel(dc, presenter, preparedNode, icon, textBrush, cx, cy);
+            return;
+        }
+
         MermaidTextRenderer.DrawInlineText(
             dc,
             presenter,
@@ -528,4 +534,38 @@ public class DefaultRenderer : MermaidRenderer
             TextAlignment.Center,
             centerVertically: true);
     }
+
+    /// <summary>
+    /// Draws a <see cref="MermaidPresenter.NodeIcons"/> icon and the label beside it as one group centered in the
+    /// box: the icon a little larger than the label's text, vertically centered on the label, and the label's lines
+    /// left-aligned after it so a wrapped label reads as one block.
+    /// </summary>
+    private static void DrawIconAndLabel(DrawingContext dc, MermaidPresenter presenter, PreparedPositionedNode preparedNode,
+        MermaidNodeIcon icon, IBrush? textBrush, double cx, double cy)
+    {
+        var fontSize = presenter.NodeLabelFontSize;
+        var iconSize = fontSize * IconScale;
+        var gap = fontSize * IconGap;
+        var text = MermaidTextRenderer.CreateFormattedText(presenter, preparedNode.LabelLayout, fontSize, textBrush, TextAlignment.Left);
+        var left = cx - (iconSize + gap + text.Width) / 2;
+
+        var viewBox = icon.ViewBox ?? icon.Geometry.Bounds;
+        if (viewBox.Width > 0 && viewBox.Height > 0)
+        {
+            var scale = iconSize / Math.Max(viewBox.Width, viewBox.Height);
+            var x = left + (iconSize - viewBox.Width * scale) / 2;
+            var y = cy - iconSize / 2 + (iconSize - viewBox.Height * scale) / 2;
+            using (dc.PushTransform(Matrix.CreateTranslation(-viewBox.X, -viewBox.Y) * Matrix.CreateScale(scale, scale) * Matrix.CreateTranslation(x, y)))
+            {
+                dc.DrawGeometry(icon.Brush ?? presenter.Foreground, null, icon.Geometry);
+            }
+        }
+
+        MermaidTextRenderer.DrawFormattedText(dc, text, left + iconSize + gap, cy, TextAlignment.Left, centerVertically: true);
+    }
+
+    // The icon's square and its gap to the label, as multiples of the label's font size. Together (~1.6em) they fit in
+    // the ~30px the layout reserves (MermaidPresenter.IconRoom) at the usual 13-16px label sizes.
+    private const double IconScale = 1.1;
+    private const double IconGap = 0.5;
 }

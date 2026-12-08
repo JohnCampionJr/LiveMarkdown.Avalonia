@@ -1,4 +1,5 @@
-﻿using System.Diagnostics.CodeAnalysis;
+﻿using System.Buffers;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -16,6 +17,7 @@ using Avalonia.Media.TextFormatting;
 using Avalonia.VisualTree;
 using Markdig.Syntax;
 using GraphemeEnumerator = Avalonia.Media.TextFormatting.Unicode.GraphemeEnumerator;
+using LineBreakEnumerator = Avalonia.Media.TextFormatting.Unicode.LineBreakEnumerator;
 
 namespace LiveMarkdown.Avalonia;
 
@@ -127,12 +129,21 @@ public partial class MarkdownTextBlock : SelectableTextBlock
     private string? _layoutText;
 
     /// <summary>
+    /// Shaped chips used by the current paint snapshot, keyed on everything their shape depends on.
+    /// Old streaming revisions are retired when the next snapshot completes.
+    /// </summary>
+    private readonly CodeInlineShapeCache codeInlineShapes = new();
+    internal int CodeInlineShapeCount => codeInlineShapes.Count;
+    internal int CodeInlineShapeMisses => codeInlineShapes.Misses;
+
+    /// <summary>
     /// Initializes a new instance of the <see cref="MarkdownTextBlock"/> class.
     /// </summary>
     public MarkdownTextBlock()
     {
         Highlights.Changed += HandleHighlightsChanged;
         LayoutUpdated += HandleLinkLayoutUpdated;
+        ObserveInlineContent(Inlines);
     }
 
     internal MarkdownSelectionScope? SelectionScope { get; private set; }
@@ -174,7 +185,29 @@ public partial class MarkdownTextBlock : SelectableTextBlock
     /// occupy one <see cref="MarkdownTextProjection.ObjectReplacementCharacter"/> position; their
     /// child text blocks use independent layouts.
     /// </summary>
-    public string LayoutText => _layoutText ??= Inlines is { Count: > 0 } inlines ? inlines.LayoutText : Text ?? string.Empty;
+    public string LayoutText => GetLayoutText();
+
+    /// <summary>
+    /// What the renderer's active text search last found in THIS block, and what it found it in — the
+    /// matcher it ran and the <see cref="LayoutText"/> instance it ran over.
+    /// </summary>
+    /// <remarks>
+    /// <para>The search re-runs on every completed layout, over every block in the renderer, because a
+    /// layout is the only point at which the text is known to be settled. Streaming a token changes ONE
+    /// block, so re-matching the rest re-derives an answer that cannot have changed — and it was
+    /// measured doing exactly that: 254 KB per append into a 400-paragraph document, against 39 KB for
+    /// the same append with no search, growing linearly with the document.</para>
+    ///
+    /// <para>Keying on the <see cref="LayoutText"/> INSTANCE is what makes this safe rather than clever.
+    /// The field behind that property is nulled whenever the block's content changes and rebuilt on the
+    /// next read, so a changed block always presents a different string object and misses the memo. Two
+    /// equal strings from separate rebuilds also miss it — a wasted re-match, never a stale answer, which
+    /// is the direction an optimisation of this kind has to fail in. The generation alongside it is the
+    /// renderer's search generation, bumped whenever a matcher is installed or cleared, so applying a search
+    /// invalidates every block by construction — there is no reset for a caller to forget, and it also
+    /// covers a caller re-applying the SAME delegate after changing what it captured.</para>
+    /// </remarks>
+    internal (int Generation, string Text, IReadOnlyList<TextHighlightRange> Ranges)? SearchMemo;
 
     /// <summary>
     /// Gets the selected text represented by this block, preserving nested inline content.
@@ -204,6 +237,12 @@ public partial class MarkdownTextBlock : SelectableTextBlock
             {
                 switch (inline)
                 {
+                    case DotInline dot:
+                    {
+                        // Its place in the layout, not its joiner: a copied selection leaves it out.
+                        if (currentIndex < selectionEnd) currentIndex += dot.Text?.Length ?? 0;
+                        break;
+                    }
                     case Run run:
                     {
                         AppendText(run.Text);
@@ -280,6 +319,8 @@ public partial class MarkdownTextBlock : SelectableTextBlock
 
     static MarkdownTextBlock()
     {
+        Run.TextProperty.Changed.AddClassHandler<Run>(static (run, _) => InvalidateParentInlineContent(run));
+        Span.InlinesProperty.Changed.AddClassHandler<Span>(static (span, _) => InvalidateParentInlineContent(span, collectionChanged: true));
         CopyingToClipboardEvent.AddClassHandler<MarkdownTextBlock>(
             async void (o, e) =>
             {
@@ -314,8 +355,11 @@ public partial class MarkdownTextBlock : SelectableTextBlock
     /// <inheritdoc/>
     protected override void OnDetachedFromLogicalTree(LogicalTreeAttachmentEventArgs e)
     {
+        ReleaseSpareLayout();
         SubscribeToHighlightStyles(null);
-        _layoutText = null;
+        inlineCachesDetached = true;
+        ObserveInlineContent(null);
+        InvalidateInlineContent(notifyMutation: false);
         _paintSnapshot = TextPaintSnapshot.Empty;
         _paintSnapshotTextRuns = null;
         _paintSnapshotDirty = true;
@@ -323,6 +367,7 @@ public partial class MarkdownTextBlock : SelectableTextBlock
         _registeredHighlightPaintSnapshot = HighlightPaintSnapshot.Empty;
         _lineGeometryLayout = null;
         _lineGeometry = [];
+        codeInlineShapes.Clear();
         ClearLinkInteraction();
         ClearInlineGeometry();
 
@@ -350,6 +395,9 @@ public partial class MarkdownTextBlock : SelectableTextBlock
     protected override void OnAttachedToLogicalTree(LogicalTreeAttachmentEventArgs e)
     {
         base.OnAttachedToLogicalTree(e);
+        inlineCachesDetached = false;
+        ObserveInlineContent(Inlines);
+        InvalidateInlineContent(notifyMutation: false); // discard caches without claiming an edit
         SubscribeToHighlightStyles(HighlightStyles);
     }
 
@@ -361,6 +409,12 @@ public partial class MarkdownTextBlock : SelectableTextBlock
         if (change.Property == SelectionStartProperty || change.Property == SelectionEndProperty)
         {
             SelectionScope?.UpdateSelection(this);
+        }
+
+        if (change.Property == TextProperty || change.Property == InlinesProperty)
+        {
+            if (change.Property == InlinesProperty && !inlineCachesDetached) ObserveInlineContent(Inlines);
+            InvalidateInlineContent();
         }
 
         if (change.Property == IsVisibleProperty)
@@ -382,6 +436,9 @@ public partial class MarkdownTextBlock : SelectableTextBlock
         {
             _paintSnapshotDirty = true;
             _lineGeometryLayout = null;
+
+            // Everything here changes how a chip shapes, so nothing already shaped is reusable.
+            codeInlineShapes.Clear();
         }
 
         if (change.Property != HighlightStylesProperty)
@@ -446,8 +503,97 @@ public partial class MarkdownTextBlock : SelectableTextBlock
     [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "set_LineSpacing")]
     private extern static void SetLineSpacing(TextParagraphProperties properties, double value);
 
+    /// <summary>
+    /// The base class's cache of SHAPED runs, which its own <c>CreateTextLayout</c> passes to every
+    /// layout it builds, and which this override has to pass too.
+    /// </summary>
+    /// <remarks>
+    /// <para>Avalonia's <c>TextBlock.ArrangeOverride</c> disposes the layout the measure just built and
+    /// makes another — deliberately, because the arrange constraint can differ from the measure's — and
+    /// the cache is what is supposed to make that second one cheap: "preserve the TextRunCache so
+    /// shaped runs are reused", as the comment there says. It is keyed by the text source index each
+    /// line starts at, so re-laying-out re-wraps rather than re-shapes.</para>
+    ///
+    /// <para>Reached rather than replaced, so the cache keeps the lifetime the base gives it: the
+    /// <c>InvalidateTextLayout</c> this control already calls invalidates it, and a measure
+    /// invalidation deliberately does not. A cache of our own would have to reproduce both, and would
+    /// get it wrong the first time either changed.</para>
+    /// </remarks>
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_textRunCache")]
+    private extern static ref TextRunCache? TextRunCacheOf(TextBlock block);
+
+    /// <summary>
+    /// Counts text layouts built, across every block. A layout is the whole cost of a paragraph —
+    /// shaping and wrapping every run in it — so how many are built per change is the thing to hold
+    /// a streaming block to. Read by the cost tests.
+    /// </summary>
+    internal static int TextLayoutsCreated;
+    internal event Action? IntrinsicMeasureInvalidated;
+    internal int LongestWordMeasureCount { get; private set; }
+
     /// <inheritdoc/>
     protected override TextLayout CreateTextLayout(string? text)
+    {
+        var maxSize = GetMaxSizeFromConstraint();
+        activeLayoutConstraint = maxSize;
+        if (TakeArrangeLayout(maxSize) is { } reused) return reused;
+        TextLayoutsCreated++;
+        ref var cache = ref TextRunCacheOf(this);
+        return CreateTextLayout(text, TextWrapping, maxSize.Width, maxSize.Height, cache ??= new TextRunCache());
+    }
+
+    /// <summary>
+    /// The width of this block's widest unbreakable run — its longest word, a whole inline-code chip — plus its
+    /// padding: the narrowest it can be laid out without breaking inside a word. What
+    /// <see cref="MarkdownTableGrid"/> floors a column at.
+    /// </summary>
+    /// <remarks>
+    /// One unwrapped layout of its own, cut at the same UAX #14 break opportunities <see cref="TextWrapping.Wrap"/>
+    /// uses, with each stretch between them measured by hit-testing. Two shortcuts were measured and do not work:
+    /// measuring the control narrow (a control's desired size is clamped to the constraint it is given), and a
+    /// layout with <see cref="TextWrapping.WrapWithOverflow"/> at a tiny width (built from this block's text
+    /// source it still broke "HeatherLight" into pieces 11px wide; at width 0 it lays out nothing at all).
+    /// </remarks>
+    internal double MeasureLongestWord()
+    {
+        LongestWordMeasureCount++;
+        using var layout = CreateTextLayout(Text, TextWrapping.NoWrap, double.PositiveInfinity, double.PositiveInfinity, null);
+        // LayoutText, not ActualText: an embedded control (an inline icon or swatch) holds one position in the
+        // layout but none in the logical text, so ActualText's indices drift from the layout's after it.
+        var text = layout.TextLines.Count == 0 ? "" : LayoutText;
+
+        var widest = 0.0;
+        var start = 0;
+        var breaks = new LineBreakEnumerator(text.AsSpan());
+        while (breaks.MoveNext(out var lineBreak))
+        {
+            // UAX #14 allows a break on either side of an embedded control, but the formatter keeps one glued
+            // to the text it touches (an icon or swatch never wraps away from its chip). Skip those breaks, so
+            // the control and its neighbour measure as the one unit they lay out as.
+            var at = lineBreak.PositionWrap;
+            if (at > 0 && at < text.Length && IsGluedToEmbeddedControl(text, at)) continue;
+
+            // PositionMeasure excludes the trailing whitespace a line would hang at a break.
+            var length = lineBreak.PositionMeasure - start;
+            if (length > 0)
+            {
+                widest = Math.Max(widest, layout.HitTestTextRange(start, length).Sum(r => r.Width));
+            }
+
+            start = at;
+        }
+
+        return Math.Ceiling(widest) + Padding.Left + Padding.Right;
+
+        static bool IsGluedToEmbeddedControl(string text, int at)
+        {
+            const char objectReplacement = MarkdownTextProjection.ObjectReplacementCharacter;
+            return (text[at - 1] == objectReplacement && !char.IsWhiteSpace(text[at]))
+                || (text[at] == objectReplacement && !char.IsWhiteSpace(text[at - 1]));
+        }
+    }
+
+    private TextLayout CreateTextLayout(string? text, TextWrapping wrapping, double maxWidth, double maxHeight, TextRunCache? cache)
     {
         var typeface = new Typeface(FontFamily, FontStyle, FontWeight, FontStretch);
 
@@ -464,7 +610,7 @@ public partial class MarkdownTextBlock : SelectableTextBlock
             true,
             false,
             defaultProperties,
-            TextWrapping,
+            wrapping,
             LineHeight,
             0,
             LetterSpacing);
@@ -483,7 +629,7 @@ public partial class MarkdownTextBlock : SelectableTextBlock
         if (_textRuns is { } textRuns)
         {
             var snapshot = GetPaintSnapshot(textRuns);
-            textSource = new MarkdownInlinesTextSource(textRuns, snapshot, textStyles);
+            textSource = new MarkdownInlinesTextSource(textRuns, snapshot, textStyles, GetRunOffsets(textRuns));
         }
         else
         {
@@ -491,8 +637,14 @@ public partial class MarkdownTextBlock : SelectableTextBlock
             textSource = new MarkdownSimpleTextSource(text ?? string.Empty, defaultProperties, textStyles);
         }
 
-        var maxSize = GetMaxSizeFromConstraint();
-        return new TextLayout(textSource, paragraphProperties, TextTrimming, maxSize.Width, maxSize.Height, MaxLines);
+        return new TextLayout(
+            textSource,
+            paragraphProperties,
+            TextTrimming,
+            maxWidth,
+            maxHeight,
+            MaxLines,
+            cache);
     }
 
     /// <inheritdoc/>
@@ -501,7 +653,7 @@ public partial class MarkdownTextBlock : SelectableTextBlock
         var snapshot = GetPaintSnapshot(_textRuns);
         var highlightPaint = GetRegisteredHighlightPaintSnapshot();
 
-        if (snapshot.BackgroundSpans.Length == 0 && highlightPaint.BackgroundSpans.Length == 0)
+        if (snapshot.BackgroundSpans.Length == 0 && highlightPaint.BackgroundSpans.Length == 0 && snapshot.Dots.Length == 0)
         {
             base.RenderTextLayout(context, origin);
             return;
@@ -515,6 +667,63 @@ public partial class MarkdownTextBlock : SelectableTextBlock
         }
 
         base.RenderTextLayout(context, origin);
+
+        if (snapshot.Dots.Length > 0)
+        {
+            using (context.PushTransform(Matrix.CreateTranslation(origin)))
+            {
+                DrawDots(context, snapshot.Dots, lines);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Each dot in the room its joiner reserved: at the reserved width's leading edge (the gap falls
+    /// between it and the text after), centred <see cref="DotInline.Elevation"/> above the baseline.
+    /// The brushes are read here rather than in the snapshot, so recolouring a dot costs a repaint and
+    /// nothing else.
+    /// </summary>
+    private void DrawDots(DrawingContext context, DotInlineSpan[] dots, TextLineGeometry[] lines)
+    {
+        foreach (var dot in dots)
+        {
+            var source = dot.Source;
+            if (source.Fill is null && source.Stroke is null)
+            {
+                continue;
+            }
+
+            var lineIndex = FindFirstLine(lines, dot.Start);
+            if (lineIndex >= lines.Length || lines[lineIndex].Start > dot.Start)
+            {
+                continue;
+            }
+
+            var line = lines[lineIndex];
+            var bounds = line.TextLine.GetTextBounds(dot.Start, dot.Length);
+            if (bounds.Count == 0)
+            {
+                continue;
+            }
+
+            var reserved = bounds[0].Rectangle;
+            var fontSize = source.FontSize;
+            var diameter = source.GetDiameter(fontSize);
+            if (diameter <= 0)
+            {
+                continue;
+            }
+
+            var rightToLeft = bounds[0].FlowDirection == FlowDirection.RightToLeft;
+            var centre = new Point(
+                rightToLeft ? reserved.Right - diameter / 2 : reserved.Left + diameter / 2,
+                line.Y + line.TextLine.Baseline - Math.Round(fontSize * source.Elevation));
+
+            var thickness = source.Stroke is null ? 0 : Math.Max(0, source.StrokeThickness);
+            var pen = thickness > 0 ? new Pen(source.Stroke, thickness) : null;
+            var radius = Math.Max(0, (diameter - thickness) / 2);
+            context.DrawEllipse(source.Fill, pen, centre, radius, radius);
+        }
     }
 
     private HighlightPaintSnapshot GetRegisteredHighlightPaintSnapshot()
@@ -842,9 +1051,17 @@ public partial class MarkdownTextBlock : SelectableTextBlock
             return _paintSnapshot;
         }
 
-        _paintSnapshot = textRuns is null ?
-            TextPaintSnapshot.Empty :
-            TextPaintSnapshot.Create(textRuns, GetCodeInlineSpans(), FlowDirection, LetterSpacing);
+        if (textRuns is null)
+        {
+            codeInlineShapes.Clear();
+            _paintSnapshot = TextPaintSnapshot.Empty;
+        }
+        else
+        {
+            codeInlineShapes.BeginSnapshot();
+            _paintSnapshot = TextPaintSnapshot.Create(textRuns, GetCachedCodeInlineSpans(), GetDotInlineSpans(), FlowDirection, LetterSpacing, codeInlineShapes);
+            codeInlineShapes.CompleteSnapshot();
+        }
         _paintSnapshotTextRuns = textRuns;
         _paintSnapshotDirty = false;
         return _paintSnapshot;
@@ -856,64 +1073,8 @@ public partial class MarkdownTextBlock : SelectableTextBlock
     /// <returns></returns>
     public CodeInlineSpan[] GetCodeInlineSpans()
     {
-        if (Inlines is not { Count: > 0 } inlines)
-        {
-            return [];
-        }
-
-        List<CodeInlineSpan>? spans = null;
-        var currentIndex = 0;
-
-        foreach (var inline in inlines)
-        {
-            AppendInline(inline);
-        }
-
-        return spans is null ? [] : spans.ToArray();
-
-        void AppendInline(Inline inline)
-        {
-            switch (inline)
-            {
-                case CodeInline codeInline:
-                {
-                    var text = codeInline.Text ?? string.Empty;
-                    var start = currentIndex;
-                    currentIndex += text.Length;
-                    spans ??= [];
-                    spans.Add(
-                        new CodeInlineSpan(
-                            start,
-                            text.Length,
-                            codeInline,
-                            codeInline.Background,
-                            codeInline.CornerRadius,
-                            codeInline.Padding,
-                            codeInline.Margin,
-                            codeInline.BorderBrush,
-                            codeInline.BorderThickness));
-                    break;
-                }
-                case Run run:
-                    currentIndex += run.Text?.Length ?? 0;
-                    break;
-                case Span span:
-                    foreach (var childInline in span.Inlines)
-                    {
-                        AppendInline(childInline);
-                    }
-
-                    break;
-                case LineBreak:
-                    currentIndex += Environment.NewLine.Length;
-                    break;
-                case InlineUIContainer:
-                    // InlineUIContainer is represented by an object replacement character in
-                    // the parent TextLayout. Its child remains a separate text layout.
-                    currentIndex += TextRun.DefaultTextSourceLength;
-                    break;
-            }
-        }
+        var spans = GetCachedCodeInlineSpans();
+        return spans.Length == 0 ? [] : (CodeInlineSpan[])spans.Clone();
     }
 
     private TextLineGeometry[] GetLineGeometry()
@@ -1038,6 +1199,11 @@ public partial class MarkdownTextBlock : SelectableTextBlock
         /// <summary>
         /// Gets the exclusive end index of this span in the text block.
         /// </summary>
+        public int End => Start + Length;
+    }
+
+    private readonly record struct DotInlineSpan(int Start, int Length, DotInline Source)
+    {
         public int End => Start + Length;
     }
 
@@ -1245,26 +1411,35 @@ public partial class MarkdownTextBlock : SelectableTextBlock
 
     private sealed class TextPaintSnapshot
     {
-        public static readonly TextPaintSnapshot Empty = new([], []);
+        public static readonly TextPaintSnapshot Empty = new([], [], []);
 
         public TextPaintSpan[] BackgroundSpans { get; }
 
+        /// <summary>The dots that got their reserved width, and so are drawn. One the formatter could not
+        /// shape a width for is left out: drawn anyway, it would sit on the text after it.</summary>
+        public DotInlineSpan[] Dots { get; }
+
         private readonly CodeInlineLayout[] _codeInlineLayouts;
 
-        private TextPaintSnapshot(TextPaintSpan[] backgroundSpans, CodeInlineLayout[] codeInlineLayouts)
+        private TextPaintSnapshot(TextPaintSpan[] backgroundSpans, CodeInlineLayout[] codeInlineLayouts, DotInlineSpan[] dots)
         {
             BackgroundSpans = backgroundSpans;
             _codeInlineLayouts = codeInlineLayouts;
+            Dots = dots;
         }
 
         public static TextPaintSnapshot Create(
             IReadOnlyList<TextRun> textRuns,
             IReadOnlyList<CodeInlineSpan> codeInlineSpans,
+            IReadOnlyList<DotInlineSpan> dotInlineSpans,
             FlowDirection flowDirection,
-            double letterSpacing)
+            double letterSpacing,
+            CodeInlineShapeCache shapeCache)
         {
             List<TextPaintSpan>? backgroundSpans = null;
             List<CodeInlineLayout>? codeInlineLayouts = null;
+            List<DotInlineSpan>? dots = null;
+            var dotIndex = 0;
             StringBuilder? codeText = null;
             TextRunProperties? codeProperties = null;
             CodeInlineSpan activeCodeInline = default;
@@ -1300,6 +1475,33 @@ public partial class MarkdownTextBlock : SelectableTextBlock
                     codeText = new StringBuilder(activeCodeInline.Length);
                     codeProperties = null;
                     codeTextValid = true;
+                }
+
+                while (dotIndex < dotInlineSpans.Count && dotInlineSpans[dotIndex].End <= runStart)
+                {
+                    dotIndex++;
+                }
+
+                if (dotIndex < dotInlineSpans.Count &&
+                    dotInlineSpans[dotIndex] is { } dot &&
+                    dot.Start == runStart &&
+                    dot.Length == runLength &&
+                    textRun is TextCharacters { Properties: { } dotProperties } dotCharacters &&
+                    dotCharacters.Text.Length == runLength &&
+                    CodeInlineLayout.TryCreateFixedWidth(
+                        dot.Start,
+                        dotCharacters.Text.ToString(),
+                        CreatePaintProperties(dotProperties, dotProperties.ForegroundBrush),
+                        flowDirection,
+                        letterSpacing,
+                        dot.Source.GetAdvance(dotProperties.FontRenderingEmSize),
+                        shapeCache,
+                        out var dotLayout))
+                {
+                    (codeInlineLayouts ??= []).Add(dotLayout);
+                    (dots ??= []).Add(dot);
+                    currentIndex = runEnd;
+                    continue;
                 }
 
                 var activeCode = hasActiveCodeInline ? activeCodeInline : default;
@@ -1372,11 +1574,18 @@ public partial class MarkdownTextBlock : SelectableTextBlock
 
             var builtBackgroundSpans = backgroundSpans is null ? Array.Empty<TextPaintSpan>() : backgroundSpans.ToArray();
             var builtCodeInlineLayouts = codeInlineLayouts is null ? Array.Empty<CodeInlineLayout>() : codeInlineLayouts.ToArray();
+            if (dots is not null)
+            {
+                // Dots and chips were collected side by side; the run lookup searches them by position.
+                Array.Sort(builtCodeInlineLayouts, static (a, b) => a.Start.CompareTo(b.Start));
+            }
+
             return builtBackgroundSpans.Length == 0 && builtCodeInlineLayouts.Length == 0 ?
                 Empty :
                 new TextPaintSnapshot(
                     builtBackgroundSpans,
-                    builtCodeInlineLayouts);
+                    builtCodeInlineLayouts,
+                    dots is null ? [] : dots.ToArray());
 
             void FinishCodeInline()
             {
@@ -1403,6 +1612,7 @@ public partial class MarkdownTextBlock : SelectableTextBlock
                         letterSpacing,
                         leftSpacing,
                         rightSpacing,
+                        shapeCache,
                         out var layout))
                 {
                     (codeInlineLayouts ??= []).Add(layout);
@@ -1534,13 +1744,23 @@ public partial class MarkdownTextBlock : SelectableTextBlock
         private readonly string text;
         private readonly ShapedCodeInlineRun[] runs;
 
-        private CodeInlineLayout(int start, string text, ShapedCodeInlineRun[] runs)
+        private CodeInlineLayout(int start, ShapedCodeInline shaped)
         {
             Start = start;
-            this.text = text;
-            this.runs = runs;
+            text = shaped.Text;
+            runs = shaped.Runs;
         }
 
+        /// <summary>
+        /// The layout for one chip, shaping it only if this text has not been shaped before.
+        /// </summary>
+        /// <remarks>
+        /// Shaping a chip builds a whole nested TextLayout, and Avalonia rebuilds a block's text runs
+        /// on every measure -- so a paragraph of chips re-shaped every one of them each time anything
+        /// in the block changed, though their text and typography had not. What changes between
+        /// measures is only WHERE a chip sits, which is the one thing the shaped form does not
+        /// contain: positions inside it are local, and Start is applied on the way out.
+        /// </remarks>
         public static bool TryCreate(
             int start,
             string text,
@@ -1549,7 +1769,97 @@ public partial class MarkdownTextBlock : SelectableTextBlock
             double letterSpacing,
             double leftSpacing,
             double rightSpacing,
+            CodeInlineShapeCache cache,
             [NotNullWhen(true)] out CodeInlineLayout? layout)
+        {
+            var key = new CodeInlineShapeKey(
+                text,
+                properties.Typeface,
+                properties.FontRenderingEmSize,
+                properties.TextDecorations,
+                properties.FontFeatures,
+                properties.CultureInfo,
+                properties.ForegroundBrush,
+                flowDirection,
+                letterSpacing,
+                leftSpacing,
+                rightSpacing);
+
+            if (!cache.TryGetValue(key, out var shaped))
+            {
+                // A chip that cannot be pre-shaped is remembered as such, so the attempt is not
+                // repeated for it on every measure either.
+                shaped = TryShape(text, properties, flowDirection, letterSpacing, leftSpacing, rightSpacing);
+                cache[key] = shaped;
+            }
+
+            if (shaped is null)
+            {
+                layout = null;
+                return false;
+            }
+
+            layout = new CodeInlineLayout(start, shaped);
+            return true;
+        }
+
+        /// <summary>
+        /// The layout for a <see cref="DotInline"/>: its text shaped as usual, then given exactly
+        /// <paramref name="width"/> of advance — the first glyph carries all of it — so the dot's room
+        /// in the line does not depend on how the font draws the character holding its place.
+        /// </summary>
+        public static bool TryCreateFixedWidth(
+            int start,
+            string text,
+            TextRunProperties properties,
+            FlowDirection flowDirection,
+            double letterSpacing,
+            double width,
+            CodeInlineShapeCache cache,
+            [NotNullWhen(true)] out CodeInlineLayout? layout)
+        {
+            var key = new CodeInlineShapeKey(
+                text,
+                properties.Typeface,
+                properties.FontRenderingEmSize,
+                properties.TextDecorations,
+                properties.FontFeatures,
+                properties.CultureInfo,
+                properties.ForegroundBrush,
+                flowDirection,
+                letterSpacing,
+                0,
+                0,
+                width);
+
+            if (!cache.TryGetValue(key, out var shaped))
+            {
+                shaped = TryShape(text, properties, flowDirection, letterSpacing, 0, 0);
+                if (shaped is not null && !shaped.Runs.Any(run => run.TrySetFixedWidth(width)))
+                {
+                    shaped = null;
+                }
+
+                cache[key] = shaped;
+            }
+
+            if (shaped is null)
+            {
+                layout = null;
+                return false;
+            }
+
+            layout = new CodeInlineLayout(start, shaped);
+            return true;
+        }
+
+        private static ShapedCodeInline? TryShape(
+            string text,
+            TextRunProperties properties,
+            FlowDirection flowDirection,
+            double letterSpacing,
+            double leftSpacing,
+            double rightSpacing)
         {
             // Avalonia's bidi resolver stores one level per Unicode code point, while
             // CoalesceLevels advances a DrawableTextRun by its UTF-16 Length. A pre-shaped
@@ -1558,8 +1868,7 @@ public partial class MarkdownTextBlock : SelectableTextBlock
             // path until Avalonia uses a consistent unit for drawable runs.
             if (HasCodePointLengthMismatch(text))
             {
-                layout = null;
-                return false;
+                return null;
             }
 
             var source = new CodeInlineTextSource(text, properties);
@@ -1616,8 +1925,7 @@ public partial class MarkdownTextBlock : SelectableTextBlock
                         var runEnd = runStart + runLength;
                         if (runStart < 0 || runEnd > text.Length)
                         {
-                            layout = null!;
-                            return false;
+                            return null;
                         }
 
                         var glyphs = new GlyphInfo[shapedRun.ShapedBuffer.Length];
@@ -1653,8 +1961,7 @@ public partial class MarkdownTextBlock : SelectableTextBlock
 
             if (shapedRuns is null)
             {
-                layout = null;
-                return false;
+                return null;
             }
 
             var builtRuns = shapedRuns
@@ -1665,8 +1972,7 @@ public partial class MarkdownTextBlock : SelectableTextBlock
             {
                 if (run.Start != expectedStart)
                 {
-                    layout = null!;
-                    return false;
+                    return null;
                 }
 
                 expectedStart = run.End;
@@ -1674,13 +1980,11 @@ public partial class MarkdownTextBlock : SelectableTextBlock
 
             if (expectedStart != text.Length || leftmostRun is null || rightmostRun is null)
             {
-                layout = null!;
-                return false;
+                return null;
             }
 
             AddEdgeSpacing(leftmostRun, rightmostRun, leftSpacing, rightSpacing);
-            layout = new CodeInlineLayout(start, text, builtRuns);
-            return true;
+            return new ShapedCodeInline(text, builtRuns);
         }
 
         private static bool HasCodePointLengthMismatch(ReadOnlySpan<char> text)
@@ -1749,6 +2053,27 @@ public partial class MarkdownTextBlock : SelectableTextBlock
         }
     }
 
+    /// <summary>One chip's shaped glyphs, independent of where the chip sits in the block's text.</summary>
+    private sealed record ShapedCodeInline(string Text, ShapedCodeInlineRun[] Runs);
+
+    /// <summary>
+    /// Everything a chip's shaped form depends on. Position is deliberately NOT part of it: that is
+    /// what changes as a block grows, and what the shaped form is reused across.
+    /// </summary>
+    private readonly record struct CodeInlineShapeKey(
+        string Text,
+        Typeface Typeface,
+        double FontRenderingEmSize,
+        TextDecorationCollection? TextDecorations,
+        IReadOnlyList<FontFeature>? FontFeatures,
+        System.Globalization.CultureInfo? CultureInfo,
+        IBrush? Foreground,
+        FlowDirection FlowDirection,
+        double LetterSpacing,
+        double LeftSpacing,
+        double RightSpacing,
+        double FixedWidth = -1);
+
     private sealed class ShapedCodeInlineRun
     {
         public int Start { get; }
@@ -1787,6 +2112,24 @@ public partial class MarkdownTextBlock : SelectableTextBlock
         public void AddVisualLeadingAdvance(double advance) => AddAdvance(advance, IsLeftToRight);
 
         public void AddVisualTrailingAdvance(double advance) => AddAdvance(advance, !IsLeftToRight);
+
+        /// <summary>Give the run exactly <paramref name="width"/> of advance, all on its first glyph, and
+        /// draw nothing of its own offset. False when it has no glyph to carry it.</summary>
+        public bool TrySetFixedWidth(double width)
+        {
+            if (_glyphs.Length == 0)
+            {
+                return false;
+            }
+
+            for (var index = 0; index < _glyphs.Length; index++)
+            {
+                var glyph = _glyphs[index];
+                _glyphs[index] = new GlyphInfo(glyph.GlyphIndex, glyph.GlyphCluster, index == 0 ? width : 0, default);
+            }
+
+            return true;
+        }
 
         public ShapedTextRun CreateRun(string sourceText, int sourceIndex, int length, TextRunProperties runProperties)
         {
@@ -1868,6 +2211,7 @@ public partial class MarkdownTextBlock : SelectableTextBlock
     internal void InvalidateInlineDecorations(bool affectsLayout = false)
     {
         _paintSnapshotDirty = true;
+        InvalidateInlineSpanCache();
 
         if (affectsLayout)
         {
@@ -1904,12 +2248,46 @@ public partial class MarkdownTextBlock : SelectableTextBlock
         }
     }
 
-    private readonly struct MarkdownInlinesTextSource(
-        IReadOnlyList<TextRun> textRuns,
-        TextPaintSnapshot paintSnapshot,
-        TextStyleSnapshot textStyles
-    ) : ITextSource
+    /// <summary>
+    /// Feeds the formatter from the runs an inline collection built.
+    /// </summary>
+    /// <remarks>
+    /// <para>The run list is INDEXED once here rather than walked per call. The formatter asks for a
+    /// run at very nearly every source index, so a scan from zero made a block quadratic in its own
+    /// run count — and a fenced code block carries two runs per line (the line, then its break), so a
+    /// 200-line block paid on the order of eighty thousand run visits per measure. Every appended line
+    /// re-measures the whole block, which is what made a streaming code block cost more per line the
+    /// longer it got.</para>
+    ///
+    /// <para>A class rather than a struct deliberately: it reaches the formatter through
+    /// <see cref="ITextSource"/> either way, so a struct was already boxed on the way in, and the
+    /// index has to be built once for the source rather than rebuilt per call.</para>
+    /// </remarks>
+    private sealed class MarkdownInlinesTextSource : ITextSource
     {
+        private readonly IReadOnlyList<TextRun> textRuns;
+        private readonly TextPaintSnapshot paintSnapshot;
+        private readonly TextStyleSnapshot textStyles;
+
+        /// <summary>
+        /// Where each non-empty run starts, ascending, with its index in <see cref="textRuns"/>.
+        /// Empty runs are left out so a lookup cannot land on one.
+        /// </summary>
+        private readonly (int Start, int RunIndex)[] runOffsets;
+
+        public MarkdownInlinesTextSource(
+            IReadOnlyList<TextRun> textRuns,
+            TextPaintSnapshot paintSnapshot,
+            TextStyleSnapshot textStyles,
+            (int Start, int RunIndex)[] runOffsets)
+        {
+            this.textRuns = textRuns;
+            this.paintSnapshot = paintSnapshot;
+            this.textStyles = textStyles;
+
+            this.runOffsets = runOffsets;
+        }
+
         public TextRun GetTextRun(int textSourceIndex)
         {
             if (paintSnapshot.TryGetCodeInlineLayout(textSourceIndex, out var codeInlineLayout) &&
@@ -1918,48 +2296,72 @@ public partial class MarkdownTextBlock : SelectableTextBlock
                 return shapedCodeRun;
             }
 
-            var currentPosition = 0;
-            foreach (var textRun in textRuns)
+            var offsetIndex = FindRun(textSourceIndex);
+            if (offsetIndex < 0)
             {
-                if (textRun.Length <= 0)
-                {
-                    continue;
-                }
-
-                if (textSourceIndex >= currentPosition + textRun.Length)
-                {
-                    currentPosition += textRun.Length;
-                    continue;
-                }
-
-                if (textRun is not TextCharacters textCharacters)
-                {
-                    return textRun;
-                }
-
-                var skip = Math.Max(0, textSourceIndex - currentPosition);
-                var remaining = textCharacters.Text[skip..];
-                var lineBreakLength = GetLineBreakLength(remaining.Span);
-                if (lineBreakLength > 0)
-                {
-                    // Avalonia's LineBreak currently reaches this source as a CRLF
-                    // TextCharacters run. Returning TextEndOfLine is important: passing that
-                    // run through InlinesTextSource leaves the formatter at the same source
-                    // index and can produce repeated zero-length visual lines.
-                    return new TextEndOfLine(lineBreakLength);
-                }
-
-                var availableLength = GetLengthBeforeLineBreak(remaining.Span);
-                var textLength = availableLength;
-                var properties = textStyles.GetPropertiesAndLimit(
-                    textSourceIndex,
-                    ref textLength,
-                    textCharacters.Properties);
-                textLength = CoerceTextRunLength(remaining.Span[..availableLength], textLength);
-                return new TextCharacters(remaining[..textLength], properties);
+                return new TextEndOfParagraph();
             }
 
-            return new TextEndOfParagraph();
+            var (currentPosition, runIndex) = runOffsets[offsetIndex];
+            var textRun = textRuns[runIndex];
+            if (textRun is not TextCharacters textCharacters)
+            {
+                return textRun;
+            }
+
+            var skip = Math.Max(0, textSourceIndex - currentPosition);
+            var remaining = textCharacters.Text[skip..];
+            var lineBreakLength = GetLineBreakLength(remaining.Span);
+            if (lineBreakLength > 0)
+            {
+                // Avalonia's LineBreak currently reaches this source as a CRLF
+                // TextCharacters run. Returning TextEndOfLine is important: passing that
+                // run through InlinesTextSource leaves the formatter at the same source
+                // index and can produce repeated zero-length visual lines.
+                return new TextEndOfLine(lineBreakLength);
+            }
+
+            var availableLength = GetLengthBeforeLineBreak(remaining.Span);
+            var textLength = availableLength;
+            var properties = textStyles.GetPropertiesAndLimit(
+                textSourceIndex,
+                ref textLength,
+                textCharacters.Properties);
+            textLength = CoerceTextRunLength(remaining.Span[..availableLength], textLength);
+            return new TextCharacters(remaining[..textLength], properties);
+        }
+
+        /// <summary>
+        /// The entry in <see cref="runOffsets"/> holding <paramref name="textSourceIndex"/>, or -1
+        /// when the index is past the last run.
+        /// </summary>
+        /// <remarks>
+        /// An index BEFORE the first run reads as the first run, which is what a scan from zero did:
+        /// it compared only against each run's end, so a negative index matched the first one.
+        /// </remarks>
+        private int FindRun(int textSourceIndex)
+        {
+            if (runOffsets.Length == 0) return -1;
+
+            var low = 0;
+            var high = runOffsets.Length - 1;
+            var result = 0;
+            while (low <= high)
+            {
+                var middle = low + ((high - low) >> 1);
+                if (runOffsets[middle].Start <= textSourceIndex)
+                {
+                    result = middle;
+                    low = middle + 1;
+                }
+                else
+                {
+                    high = middle - 1;
+                }
+            }
+
+            var (start, runIndex) = runOffsets[result];
+            return textSourceIndex < start + textRuns[runIndex].Length ? result : -1;
         }
     }
 
@@ -2009,27 +2411,26 @@ public partial class MarkdownTextBlock : SelectableTextBlock
         return text[0] is '\n' or '\u2028' or '\u2029' ? 1 : 0;
     }
 
+    /// <summary>The characters <see cref="GetLineBreakLength"/> recognizes, for a vectorized scan.</summary>
+    private static readonly SearchValues<char> LineBreakCharacters = SearchValues.Create("\r\n\u2028\u2029");
+
     private static int GetLengthBeforeLineBreak(ReadOnlySpan<char> text)
     {
-        for (var index = 0; index < text.Length; index++)
-        {
-            if (GetLineBreakLength(text[index..]) > 0)
-            {
-                return index;
-            }
-        }
-
-        return text.Length;
+        // Was a per-character loop that re-sliced the span and called GetLineBreakLength on each
+        // position; this runs for every run the formatter asks for, on every measure.
+        var index = text.IndexOfAny(LineBreakCharacters);
+        return index < 0 ? text.Length : index;
     }
 
     /// <inheritdoc/>
     protected override void OnMeasureInvalidated()
     {
-        _layoutText = null;
+        ReleaseArrangeLayouts();
         if (_textRuns is null) ClearInlineGeometry();
         var textRuns = _textRuns;
         base.OnMeasureInvalidated();
         _textRuns = textRuns;
+        IntrinsicMeasureInvalidated?.Invoke();
     }
 
     private static void InvalidateRendererTextState(Visual? visual)

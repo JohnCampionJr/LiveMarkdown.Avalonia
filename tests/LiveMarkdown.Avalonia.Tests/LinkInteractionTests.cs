@@ -75,7 +75,9 @@ public class LinkInteractionTests
         var initial = GeometryOf(block, link);
         before.Text = "longer ";
         before.Text = "a much longer prefix ";
-        view.Window.Width = 160;
+        // Narrow the block itself: a headless window keeps its first size, and with a real font this
+        // link fits the 400 it starts at, so only a narrower block makes it wrap.
+        block.Width = 160;
         view.Window.UpdateLayout();
         var current = GeometryOf(block, link);
         Assert.Multiple(() =>

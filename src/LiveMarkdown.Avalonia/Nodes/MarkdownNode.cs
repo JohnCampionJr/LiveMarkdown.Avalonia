@@ -106,11 +106,20 @@ public abstract partial class MarkdownNode
     {
         if (!_isReleased && !IsDirty(markdownObject, change))
         {
+            if (MarkdownRenderDiagnostics.Current is { } skipped) skipped.SkippedNodes++;
             // No need to update, the change does not affect this node
             return null;
         }
 
         _isReleased = false;
+        var metrics = MarkdownRenderDiagnostics.Current;
+        if (metrics is not null)
+        {
+            if (this is InlineNode) metrics.InlineUpdates++;
+            else metrics.BlockUpdates++;
+        }
+        using var phase = MarkdownRenderDiagnostics.Measure(this is CodeBlockNode ? MarkdownRenderPhase.Code
+            : this is InlineNode ? MarkdownRenderPhase.Inlines : MarkdownRenderPhase.Blocks);
         var result = UpdateWithHooks(documentNode, markdownObject, change, cancellationToken);
         span = markdownObject.Span;
 

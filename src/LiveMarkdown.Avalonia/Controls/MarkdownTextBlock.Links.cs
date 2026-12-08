@@ -162,7 +162,26 @@ public partial class MarkdownTextBlock
         PointerOverLink = link;
         link?.SetIsPointerOver(true);
         PseudoClasses.Set(":pointerover-link", link is not null);
+        UpdateLinkTip();
         RaiseEvent(new RoutedEventArgs(LinkPointerOverChangedEvent, this));
+    }
+
+    private bool _showingLinkTip;
+
+    /// <summary>The hovered link's <see cref="Link.Tip"/>, as this block's tooltip. A block's own tooltip,
+    /// set by anyone else, is left alone unless a link tip replaced it.</summary>
+    private void UpdateLinkTip()
+    {
+        if (PointerOverLink?.Tip is { } tip)
+        {
+            if (!_showingLinkTip || !Equals(ToolTip.GetTip(this), tip)) ToolTip.SetTip(this, tip);
+            _showingLinkTip = true;
+        }
+        else if (_showingLinkTip)
+        {
+            ClearValue(ToolTip.TipProperty);
+            _showingLinkTip = false;
+        }
     }
 
     private void HandleLinkLayoutUpdated(object? sender, EventArgs e)
